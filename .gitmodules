@@ -1,0 +1,3 @@
+[submodule "vendor/AudioMoth-Project"]
+	path = vendor/AudioMoth-Project
+	url = https://github.com/OpenAcousticDevices/AudioMoth-Project.git

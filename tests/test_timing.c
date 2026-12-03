@@ -1,0 +1,100 @@
+#include "timing.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void check_rmc(const char *payload, bool accepted, uint32_t expected) {
+    char sentence[128];
+    unsigned checksum = 0;
+    for (const char *p = payload; *p; ++p) checksum ^= (unsigned char)*p;
+    snprintf(sentence, sizeof(sentence), "$%s*%02X", payload, checksum);
+    uint32_t utc;
+    assert(parse_rmc_utc(sentence, &utc) == accepted);
+    if (accepted) assert(utc == expected);
+    sentence[strlen(sentence) - 1] = 'Z';
+    assert(!parse_rmc_utc(sentence, &utc));
+}
+
+static void write_fixture(const char *path) {
+    uint8_t bytes[WAV_HEADER_BYTES];
+    wav_header(bytes, 16, 8 + TIMING_HEADER_BYTES + ANCHOR_BYTES);
+    FILE *file = fopen(path, "wb");
+    assert(file);
+    assert(fwrite(bytes, 1, sizeof(bytes), file) == sizeof(bytes));
+    for (unsigned i = 0; i < 16; ++i) {
+        uint16_t word = (uint16_t)microphone_word(-1200, false, i >= 9);
+        assert(fputc(word & 255, file) != EOF);
+        assert(fputc(word >> 8, file) != EOF);
+    }
+    const uint8_t chunk[8] = {'m', 'p', 'p', 's', TIMING_HEADER_BYTES + ANCHOR_BYTES, 0, 0, 0};
+    assert(fwrite(chunk, 1, sizeof(chunk), file) == sizeof(chunk));
+    timing_header(bytes, 42, 17, 100, 0, 1);
+    assert(fwrite(bytes, 1, TIMING_HEADER_BYTES, file) == TIMING_HEADER_BYTES);
+    anchor_t anchor = {108 * SAMPLE_TICKS + 48, 1800000000, ANCHOR_VALID, 3};
+    encode_anchor(bytes, &anchor);
+    assert(fwrite(bytes, 1, ANCHOR_BYTES, file) == ANCHOR_BYTES);
+    assert(fclose(file) == 0);
+}
+
+int main(int argc, char **argv) {
+    uint32_t utc;
+    assert(utc_seconds(2027, 1, 15, 20, 0, 0, &utc) && utc == 1800043200);
+    assert(utc_seconds(2024, 2, 29, 23, 59, 59, &utc));
+    assert(!utc_seconds(2025, 2, 29, 23, 59, 59, &utc));
+    assert(!utc_seconds(2024, 0, 29, 23, 59, 59, &utc));
+    assert(!utc_seconds(2024, 2, 29, 23, 59, 60, &utc));
+    assert(utc_seconds(2024, 3, 1, 0, 0, 0, &utc));
+    check_rmc("GNRMC,000000.00,A,5500.000,N,01200.000,E,0,0,010324,,,A", true, utc);
+    check_rmc("GPRMC,000000.000,A,5500.0,N,01200.0,E,0,0,010324,,,A", true, utc);
+    check_rmc("GPRMC,000000,A,5500.0,N,01200.0,E,0,0,010324", true, utc);
+    check_rmc("GPRMC,000000.10,A,5500.0,N,01200.0,E,0,0,010324,,,A", false, 0);
+    check_rmc("GPRMC,000000.00,V,,,,,,,010324,,,N", false, 0);
+    check_rmc("GPRMC,000000.00,A,5500.0,N,01200.0,E,0,0,310224,,,A", false, 0);
+    assert(!parse_rmc_utc("$GPRMC,000000,A", &utc));
+
+    settings_t settings;
+    const char *error;
+    char config[] = "# bench\r\nstart_utc = 2027-01-15T20:00:00Z\nduration_seconds = 20\nsegment_seconds = 10\ngain = \"medium\"\n";
+    assert(parse_settings(config, &settings, &error));
+    assert(settings.start_utc == 1800043200 && settings.duration_seconds == 20 &&
+           settings.segment_seconds == 10 && settings.gps_baud == 9600 && settings.gain == 2);
+    char bad[] = "duration_seconds = 429496729600\n";
+    assert(!parse_settings(bad, &settings, &error));
+    char duplicate[] = "gps_baud = 9600\ngps_baud = 9600\n";
+    assert(!parse_settings(duplicate, &settings, &error));
+
+    assert(extend_capture(65540, 65534) == 65534);
+    assert(extend_capture(131077, 3) == 131075);
+    for (uint64_t base = 65536; base <= 10 * 65536; base += 65536) {
+        for (int offset = -20; offset <= 20; ++offset) {
+            uint64_t event = (uint64_t)((int64_t)base + offset);
+            assert(extend_capture(base + 22, (uint16_t)event) == event);
+        }
+    }
+    for (int64_t edge = -127; edge <= 129; ++edge) {
+        int64_t first = sample_at_or_after(edge);
+        assert(first * SAMPLE_TICKS >= edge && (first - 1) * SAMPLE_TICKS < edge);
+    }
+
+    gps_time_t clock = {0};
+    assert(!gps_label(&clock, 10, 333, 1800000000));
+    assert(gps_predict(&clock, 11, CLOCK_HZ + 340) == 0);
+    assert(gps_label(&clock, 11, CLOCK_HZ + 340, 1800000001));
+    assert(!gps_label(&clock, 11, CLOCK_HZ + 340, 1800000001));
+    assert(gps_predict(&clock, 12, 2 * CLOCK_HZ + 350) == 1800000002);
+    assert(gps_predict(&clock, 12, 3 * CLOCK_HZ + 350) == 0);
+    assert(!gps_label(&clock, 12, 3 * CLOCK_HZ + 350, 1800000003));
+    assert(gps_label(&clock, 13, 4 * CLOCK_HZ + 360, 1800000004));
+    assert(gps_predict(&clock, 14, 5 * CLOCK_HZ + 365) == 1800000005);
+
+    assert(microphone_word(1024, false, true) == 16385);
+    assert(microphone_word(-2048, false, false) == -32768);
+    assert(microphone_word(-2048, true, true) == 32753);
+    for (int16_t sample = -2048; sample <= 2047; ++sample) {
+        assert((microphone_word(sample, false, true) & ~1) == sample * 16);
+    }
+    if (argc > 1) write_fixture(argv[1]);
+    puts("C timing checks passed");
+    return 0;
+}

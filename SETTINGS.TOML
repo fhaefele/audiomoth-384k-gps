@@ -1,0 +1,6 @@
+# Use a common UTC date-time for scheduled capture, e.g. 2027-01-15T20:00:00Z.
+start_utc = "next_pps"
+duration_seconds = 20
+segment_seconds = 10
+gain = "medium"
+gps_baud = 9600
