@@ -6,7 +6,7 @@ The prototype targets MicroMoth 1.0.1. Flashing, electrical fan-out, ADC capture
 
 ## Flash a bench unit
 
-1. Download the application-only `audiomoth-384k-gps.bin`, its SHA-256 file, and `SETTINGS.TOML` from the [bench prerelease](https://github.com/fhaefele/audiomoth-384k-gps/releases).
+1. Download and unpack the [bench prerelease bundle](https://github.com/fhaefele/audiomoth-384k-gps/releases/tag/v0.1.0). It contains the application-only `audiomoth-384k-gps.bin`, SHA-256 checksum, `SETTINGS.TOML`, and the license notices.
 2. Connect one MicroMoth by USB in USB/OFF. In the [AudioMoth Flash App](https://www.openacousticdevices.info/flashing), choose **Use Local File**, select the binary, leave **Overwrite bootloader** unchecked, and flash. Power-cycle before using the firmware.
 3. Put `SETTINGS.TOML` in the root of each microSD card. The supplied config runs for 20 seconds in 10-second WAV segments. It starts on the next PPS after verifying two consecutive UTC labels. Use the same future UTC start on all four cards for a scheduled run, with time for the GPS receiver to get a fix.
 4. Connect the GPS signals below. Switch to CUSTOM or DEFAULT to arm. Red indicates recording, green indicates successful completion, and red at rest indicates an error. Read `STATUS.TXT` for the outcome and diagnostics. Keep the SD card installed until the recorder finishes. Power-cycle to run another session.
@@ -83,6 +83,14 @@ The software tests simulate different phases and crystal errors on four units, c
 3. Align, then run `measure`. Keep the raw captures, grid manifest, six-pair delay report, and source model and firmware versions with the results. Check for whole-sample and whole-second offsets as well as fractional residuals. The design target is about 1 µs pairwise.
 4. Exercise rollover, GPS loss, a single disconnected branch, power cycling, and a sustained run with the intended SD cards. Verify that only supported intervals are produced after interrupted timing and that missing PCM is never time-compressed during alignment.
 
-## License
+## Attribution and licenses
 
-Local prototype code is MIT. The pinned [AudioMoth-Project](https://github.com/OpenAcousticDevices/AudioMoth-Project) submodule retains its upstream notices and licenses. The design and bench acceptance criteria are tracked in [issue #1](https://github.com/fhaefele/audiomoth-384k-gps/issues/1).
+The prototype firmware and offline tools in this repository are released under the [MIT License](LICENSE).
+
+The flash image builds against Open Acoustic Devices' **AudioMoth-Project** for board initialization, audio and DMA, SD access, USB, and the application linker layout. Open Acoustic Devices releases its software under MIT. This repository pins the upstream submodule and retains its copyright and license notices. [Open Acoustic Devices reuse policy](https://www.openacousticdevices.info/open-source) · [Pinned AudioMoth-Project](https://github.com/OpenAcousticDevices/AudioMoth-Project/tree/63d4e3646fa43a29b3c0e2b31ae24103c74b57bd)
+
+The standard firmware's 384 kHz capture path and the GPS Sync firmware's PPS timing approach informed this design. [AudioMoth Firmware Basic](https://github.com/OpenAcousticDevices/AudioMoth-Firmware-Basic) · [AudioMoth GPS Sync](https://github.com/OpenAcousticDevices/AudioMoth-GPS-Sync)
+
+The image also contains SDK and runtime code under separate terms, including Silicon Labs' legacy terms for the USB and microSD drivers, Arm startup and CMSIS notices, ChaN's FatFs notices, and the linked Arm GNU runtime notices. The bench bundle ships with [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) and the project license. [Silicon Labs EFM32 SDK licensing overview](https://community.silabs.com/s/article/software-licensing-for-efm32?language=en_US)
+
+The design and bench acceptance criteria are tracked in [issue #1](https://github.com/fhaefele/audiomoth-384k-gps/issues/1).
