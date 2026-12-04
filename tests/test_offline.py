@@ -229,6 +229,26 @@ assert recording.pcm(1279, 1280).tolist() == [158]
         with self.assertRaisesRegex(ValueError, "nonmonotonic PPS across files"):
             Recording([Segment.read(path) for path in paths])
 
+    def test_bracketing_marker_is_checked_in_the_adjacent_wav(self) -> None:
+        anchor = Anchor(16 * TICKS, 1800000001, VALID, 1)
+        first = np.zeros(16, dtype="<i2")
+        second = np.zeros(16, dtype="<i2")
+        for before, after in ((0, 0), (1, 1), (0, 1)):
+            with self.subTest(before=before, after=after):
+                first_path = self.root / f"{before}{after}-first.WAV"
+                second_path = self.root / f"{before}{after}-second.WAV"
+                first[-1], second[0] = before, after
+                write_fixture(first_path, first, 0, [anchor], 3, 1)
+                write_fixture(second_path, second, 16, [], 3, 1)
+                parts = [Segment.read(first_path), Segment.read(second_path)]
+                if after and not before:
+                    self.assertEqual(Recording(parts).anchors, [anchor])
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "missing PPS rising marker"
+                    ):
+                        Recording(parts)
+
     def test_output_device_without_hardlinks_publishes_without_clobbering(self) -> None:
         path = self.root / "output.WAV"
         with (
@@ -251,6 +271,18 @@ assert recording.pcm(1279, 1280).tolist() == [158]
             ):
                 publish_output(staging, path)
             self.assertFalse(path.exists())
+
+    def test_windows_exfat_hardlink_error_uses_copy_fallback(self) -> None:
+        error = OSError(errno.EINVAL, "invalid function")
+        error.winerror = 1
+        path = self.root / "output.WAV"
+        with (
+            tempfile.TemporaryFile() as staging,
+            patch("sync.os.link", side_effect=error),
+        ):
+            staging.write(b"test audio")
+            publish_output(staging, path)
+        self.assertEqual(path.read_bytes(), b"test audio")
 
     def test_inspect_cli_returns_machine_readable_timing(self) -> None:
         path = self.root / "cli.WAV"

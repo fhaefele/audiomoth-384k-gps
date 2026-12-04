@@ -128,6 +128,18 @@ class Segment:
             raise ValueError(f"{self.path}: truncated PCM data")
         return np.frombuffer(data, dtype="<i2")
 
+    def validate_marker(
+        self, file: BinaryIO, sample: int, previous_high: bool = False
+    ) -> None:
+        first = max(0, sample - 1)
+        words = self.read_samples(file, first, sample + 1 - first)
+        if sample:
+            previous_high = bool(words[0] & 1)
+        if not words[-1] & 1 or previous_high:
+            raise ValueError(
+                f"{self.path}: missing PPS rising marker at sample {sample}"
+            )
+
     def validate(self, file: BinaryIO) -> None:
         for index, anchor in enumerate(self.anchors):
             if anchor.flags != VALID:
@@ -142,12 +154,7 @@ class Segment:
                     raise ValueError(f"{self.path}: nonmonotonic PPS anchors")
             sample = anchor.marker - self.first
             if 0 <= sample < self.samples:
-                previous = max(0, sample - 1)
-                words = self.read_samples(file, previous, sample - previous + 1)
-                if not int(words[-1]) & 1 or (sample > 0 and int(words[0]) & 1):
-                    raise ValueError(
-                        f"{self.path}: missing PPS rising marker at sample {sample}"
-                    )
+                self.validate_marker(file, sample)
 
 
 @dataclass
@@ -162,6 +169,7 @@ class Recording:
         self.device = self.parts[0].device
         self.session = self.parts[0].session
         by_sequence: dict[int, Anchor] = {}
+        checked_markers = set()
         for index, part in enumerate(self.parts):
             if part.flags:
                 raise ValueError(f"{part.path}: firmware flagged incomplete capture")
@@ -173,6 +181,8 @@ class Recording:
                     raise ValueError(
                         f"{part.path}: inconsistent PPS near file boundary"
                     )
+                if part.first < anchor.marker < part.end:
+                    checked_markers.add(anchor.sequence)
         self.anchors = sorted(by_sequence.values(), key=lambda anchor: anchor.ticks)
         for earlier, later in itertools.pairwise(self.anchors):
             if not (
@@ -181,6 +191,26 @@ class Recording:
                 and earlier.sequence < later.sequence
             ):
                 raise ValueError(f"{self.parts[0].path}: nonmonotonic PPS across files")
+
+        for anchor in self.anchors:
+            marker = anchor.marker
+            if (
+                anchor.sequence in checked_markers
+                or not self.first <= marker < self.end
+            ):
+                continue
+            index = bisect.bisect_right(self.starts, marker) - 1
+            part = self.parts[index]
+            sample = marker - part.first
+            previous_high = False
+            if not sample and index:
+                previous = self.parts[index - 1]
+                with previous.path.open("rb") as file:
+                    previous_high = bool(
+                        previous.read_samples(file, previous.samples - 1, 1)[0] & 1
+                    )
+            with part.path.open("rb") as file:
+                part.validate_marker(file, sample, previous_high)
 
     def pcm(self, start: int, stop: int) -> np.ndarray:
         if not self.first <= start <= stop <= self.end:
@@ -289,7 +319,9 @@ def publish_output(temporary: BinaryIO, path: Path) -> None:
         os.link(temporary.name, path)
         return
     except OSError as error:
-        if error.errno not in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP):
+        # Windows can map ERROR_INVALID_FUNCTION to EINVAL on exFAT.
+        unsupported = error.errno in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP)
+        if not unsupported and getattr(error, "winerror", None) not in (1, 50):
             raise
 
     # FAT and exFAT lack hard links. Reserve the destination exclusively.
