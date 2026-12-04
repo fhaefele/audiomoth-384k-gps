@@ -33,8 +33,8 @@ The parser accepts a flat subset of TOML with the keys in [SETTINGS.TOML](SETTIN
 Install [uv](https://docs.astral.sh/uv/) and run these commands from the checkout. Copy the completed WAV parts from all four units into one directory and preserve the originals.
 
 ```sh
-uv run --locked sync.py inspect recordings/*.WAV > capture-report.json
-uv run --locked sync.py align recordings/*.WAV --output aligned > utc-grid.json
+uv run --locked sync.py inspect recordings > capture-report.json
+uv run --locked sync.py align recordings --output aligned > utc-grid.json
 uv run --locked sync.py measure utc-grid.json --input-dir aligned > pairwise-delays.json
 ```
 
