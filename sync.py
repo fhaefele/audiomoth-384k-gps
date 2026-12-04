@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import errno
 import itertools
 import json
 import os
+import shutil
 import struct
 import tempfile
 import wave
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 
@@ -48,12 +51,13 @@ class Segment:
     session: int
     first: int
     flags: int
-    data: np.memmap
+    data_offset: int
+    samples: int
     anchors: tuple[Anchor, ...]
 
     @property
     def end(self) -> int:
-        return self.first + len(self.data)
+        return self.first + self.samples
 
     @classmethod
     def read(cls, path: Path) -> Segment:
@@ -111,14 +115,32 @@ class Segment:
                 Anchor(*ANCHOR.unpack(file.read(ANCHOR.size))) for _ in range(count)
             )
 
-        data = np.memmap(
-            path, dtype="<i2", mode="r", offset=data_at, shape=(data_size // 2,)
-        )
-        segment = cls(path, device, session, first, flags, data, anchors)
-        segment.validate()
-        return segment
+            segment = cls(
+                path, device, session, first, flags, data_at, data_size // 2, anchors
+            )
+            segment.validate(file)
+            return segment
 
-    def validate(self) -> None:
+    def read_samples(self, file: BinaryIO, first: int, count: int) -> np.ndarray:
+        file.seek(self.data_offset + first * 2)
+        data = file.read(count * 2)
+        if len(data) != count * 2:
+            raise ValueError(f"{self.path}: truncated PCM data")
+        return np.frombuffer(data, dtype="<i2")
+
+    def validate_marker(
+        self, file: BinaryIO, sample: int, previous_high: bool = False
+    ) -> None:
+        first = max(0, sample - 1)
+        words = self.read_samples(file, first, sample + 1 - first)
+        if sample:
+            previous_high = bool(words[0] & 1)
+        if not words[-1] & 1 or previous_high:
+            raise ValueError(
+                f"{self.path}: missing PPS rising marker at sample {sample}"
+            )
+
+    def validate(self, file: BinaryIO) -> None:
         for index, anchor in enumerate(self.anchors):
             if anchor.flags != VALID:
                 raise ValueError(f"{self.path}: unknown or invalid anchor flags")
@@ -131,13 +153,8 @@ class Segment:
                 ):
                     raise ValueError(f"{self.path}: nonmonotonic PPS anchors")
             sample = anchor.marker - self.first
-            if 0 <= sample < len(self.data) and (
-                not int(self.data[sample]) & 1
-                or (sample > 0 and int(self.data[sample - 1]) & 1)
-            ):
-                raise ValueError(
-                    f"{self.path}: missing PPS rising marker at sample {sample}"
-                )
+            if 0 <= sample < self.samples:
+                self.validate_marker(file, sample)
 
 
 @dataclass
@@ -152,6 +169,7 @@ class Recording:
         self.device = self.parts[0].device
         self.session = self.parts[0].session
         by_sequence: dict[int, Anchor] = {}
+        checked_markers = set()
         for index, part in enumerate(self.parts):
             if part.flags:
                 raise ValueError(f"{part.path}: firmware flagged incomplete capture")
@@ -163,17 +181,51 @@ class Recording:
                     raise ValueError(
                         f"{part.path}: inconsistent PPS near file boundary"
                     )
+                if part.first < anchor.marker < part.end:
+                    checked_markers.add(anchor.sequence)
         self.anchors = sorted(by_sequence.values(), key=lambda anchor: anchor.ticks)
+        for earlier, later in itertools.pairwise(self.anchors):
+            if not (
+                earlier.ticks < later.ticks
+                and earlier.utc < later.utc
+                and earlier.sequence < later.sequence
+            ):
+                raise ValueError(f"{self.parts[0].path}: nonmonotonic PPS across files")
+
+        for anchor in self.anchors:
+            marker = anchor.marker
+            if (
+                anchor.sequence in checked_markers
+                or not self.first <= marker < self.end
+            ):
+                continue
+            index = bisect.bisect_right(self.starts, marker) - 1
+            part = self.parts[index]
+            sample = marker - part.first
+            previous_high = False
+            if not sample and index:
+                previous = self.parts[index - 1]
+                with previous.path.open("rb") as file:
+                    previous_high = bool(
+                        previous.read_samples(file, previous.samples - 1, 1)[0] & 1
+                    )
+            with part.path.open("rb") as file:
+                part.validate_marker(file, sample, previous_high)
 
     def pcm(self, start: int, stop: int) -> np.ndarray:
-        if start < self.first or stop > self.end:
+        if not self.first <= start <= stop <= self.end:
             raise ValueError("requested audio outside recording")
+        if start == stop:
+            return np.empty(0, dtype="<i2")
         index = bisect.bisect_right(self.starts, start) - 1
         pieces = []
         while start < stop:
             part = self.parts[index]
             stop_here = min(stop, part.end)
-            pieces.append(part.data[start - part.first : stop_here - part.first])
+            with part.path.open("rb") as file:
+                pieces.append(
+                    part.read_samples(file, start - part.first, stop_here - start)
+                )
             start = stop_here
             index += 1
         words = pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
@@ -261,6 +313,28 @@ def covered(intervals: list[Interval]) -> list[tuple[int, int]]:
     return spans
 
 
+def publish_output(temporary: BinaryIO, path: Path) -> None:
+    temporary.flush()
+    try:
+        os.link(temporary.name, path)
+        return
+    except OSError as error:
+        # Windows can map ERROR_INVALID_FUNCTION to EINVAL on exFAT.
+        unsupported = error.errno in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP)
+        if not unsupported and getattr(error, "winerror", None) not in (1, 50):
+            raise
+
+    # FAT and exFAT lack hard links. Reserve the destination exclusively.
+    temporary.seek(0)
+    target = path.open("xb")
+    try:
+        with target:
+            shutil.copyfileobj(temporary, target)
+    except BaseException:
+        path.unlink()
+        raise
+
+
 def write_output(
     path: Path,
     recording: Recording,
@@ -294,8 +368,7 @@ def write_output(
                 cursor = stop
             if cursor != end:
                 raise ValueError("incomplete synchronized output")
-        temporary.flush()
-        os.link(temporary.name, path)
+        publish_output(temporary, path)
 
 
 def inspect(path: Path) -> dict:
@@ -305,7 +378,7 @@ def inspect(path: Path) -> dict:
         "device": f"{item.device:016X}",
         "session": f"{item.session:016X}",
         "rate_hz": RATE,
-        "samples": len(item.data),
+        "samples": item.samples,
         "first_sample": item.first,
         "capture_flags": item.flags,
         "anchors": [vars(anchor) for anchor in item.anchors],
@@ -553,17 +626,36 @@ def measure(
     ]
 
 
+def input_paths(inputs: list[Path]) -> list[Path]:
+    paths = []
+    for path in inputs:
+        if path.is_dir():
+            parts = sorted(
+                item
+                for item in path.iterdir()
+                if item.suffix.lower() == ".wav" and item.is_file()
+            )
+            if not parts:
+                raise ValueError(f"{path}: no WAV files")
+            paths.extend(parts)
+        else:
+            paths.append(path)
+    return paths
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     describe = commands.add_parser(
         "inspect", help="show and validate embedded timing data"
     )
-    describe.add_argument("inputs", nargs="+", type=Path)
+    describe.add_argument(
+        "inputs", nargs="+", type=Path, help="WAV files or directories"
+    )
     sync = commands.add_parser(
         "align", help="write aligned WAVs and print the UTC grid report"
     )
-    sync.add_argument("inputs", nargs="+", type=Path)
+    sync.add_argument("inputs", nargs="+", type=Path, help="WAV files or directories")
     sync.add_argument("--output", required=True, type=Path)
     synthetic = commands.add_parser(
         "simulate", help="generate a four-device test dataset"
@@ -581,9 +673,9 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.command == "inspect":
-            result = [inspect(path) for path in args.inputs]
+            result = [inspect(path) for path in input_paths(args.inputs)]
         elif args.command == "align":
-            result = align(args.inputs, args.output)
+            result = align(input_paths(args.inputs), args.output)
         elif args.command == "measure":
             result = measure(
                 json.loads(args.report.read_text()),

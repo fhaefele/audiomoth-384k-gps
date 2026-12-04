@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import itertools
 import json
 import subprocess
@@ -8,6 +9,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -22,6 +24,7 @@ from sync import (
     align,
     good_intervals,
     measure,
+    publish_output,
     simulate,
     write_fixture,
 )
@@ -58,11 +61,13 @@ class OfflineTests(unittest.TestCase):
             segment.anchors[0], Anchor(108 * TICKS + 48, 1800000000, VALID, 3)
         )
         self.assertEqual(segment.anchors[0].marker, 109)
-        self.assertEqual(segment.data[8], -19200)
-        self.assertEqual(segment.data[9], -19199)
         with wave.open(str(path), "rb") as reader:
             self.assertEqual(reader.getnframes(), 16)
             self.assertEqual(reader.getframerate(), RATE)
+            reader.setpos(8)
+            np.testing.assert_array_equal(
+                np.frombuffer(reader.readframes(2), dtype="<i2"), [-19200, -19199]
+            )
         np.testing.assert_array_equal(Recording([segment]).pcm(100, 116), -19200)
 
     def test_four_clocks_align_across_rollover_and_ultrasonic_band(self) -> None:
@@ -176,13 +181,116 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "gapped input segments"):
             Recording([first, last])
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux FD limits")
+    def test_many_wav_parts_under_a_low_file_descriptor_limit(self) -> None:
+        paths = []
+        for index in range(80):
+            path = self.root / f"{index:03}.WAV"
+            write_fixture(
+                path, np.full(16, 2 * index, dtype="<i2"), index * 16, [], 3, 1
+            )
+            paths.append(path)
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """\
+import resource
+import sys
+from pathlib import Path
+from sync import Recording, Segment
+
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+recording = Recording([Segment.read(Path(path)) for path in sys.argv[1:]])
+assert recording.pcm(15, 17).tolist() == [0, 2]
+assert recording.pcm(1279, 1280).tolist() == [158]
+""",
+                *paths,
+            ],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+        )
+
+    def test_utc_regression_across_wav_parts_is_rejected(self) -> None:
+        paths = [self.root / name for name in ("first.WAV", "second.WAV")]
+        for index, path in enumerate(paths):
+            first = index * 16
+            data = np.zeros(16, dtype="<i2")
+            data[1] = 1
+            write_fixture(
+                path,
+                data,
+                first,
+                [Anchor((first + 1) * TICKS, 1800000001 - index, VALID, index + 1)],
+                3,
+                1,
+            )
+        with self.assertRaisesRegex(ValueError, "nonmonotonic PPS across files"):
+            Recording([Segment.read(path) for path in paths])
+
+    def test_bracketing_marker_is_checked_in_the_adjacent_wav(self) -> None:
+        anchor = Anchor(16 * TICKS, 1800000001, VALID, 1)
+        first = np.zeros(16, dtype="<i2")
+        second = np.zeros(16, dtype="<i2")
+        for before, after in ((0, 0), (1, 1), (0, 1)):
+            with self.subTest(before=before, after=after):
+                first_path = self.root / f"{before}{after}-first.WAV"
+                second_path = self.root / f"{before}{after}-second.WAV"
+                first[-1], second[0] = before, after
+                write_fixture(first_path, first, 0, [anchor], 3, 1)
+                write_fixture(second_path, second, 16, [], 3, 1)
+                parts = [Segment.read(first_path), Segment.read(second_path)]
+                if after and not before:
+                    self.assertEqual(Recording(parts).anchors, [anchor])
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "missing PPS rising marker"
+                    ):
+                        Recording(parts)
+
+    def test_output_device_without_hardlinks_publishes_without_clobbering(self) -> None:
+        path = self.root / "output.WAV"
+        with (
+            tempfile.TemporaryFile() as staging,
+            patch("sync.os.link", side_effect=OSError(errno.ENOTSUP, "no hard links")),
+        ):
+            staging.write(b"test audio")
+            publish_output(staging, path)
+            self.assertEqual(path.read_bytes(), b"test audio")
+            staging.seek(0)
+            staging.write(b"other data")
+            with self.assertRaises(FileExistsError):
+                publish_output(staging, path)
+            self.assertEqual(path.read_bytes(), b"test audio")
+
+            path.unlink()
+            with (
+                patch("sync.shutil.copyfileobj", side_effect=OSError("disk full")),
+                self.assertRaisesRegex(OSError, "disk full"),
+            ):
+                publish_output(staging, path)
+            self.assertFalse(path.exists())
+
+    def test_windows_exfat_hardlink_error_uses_copy_fallback(self) -> None:
+        error = OSError(errno.EINVAL, "invalid function")
+        error.winerror = 1
+        path = self.root / "output.WAV"
+        with (
+            tempfile.TemporaryFile() as staging,
+            patch("sync.os.link", side_effect=error),
+        ):
+            staging.write(b"test audio")
+            publish_output(staging, path)
+        self.assertEqual(path.read_bytes(), b"test audio")
+
     def test_inspect_cli_returns_machine_readable_timing(self) -> None:
         path = self.root / "cli.WAV"
         subprocess.run(
             [ROOT / "build/test-timing", path], check=True, capture_output=True
         )
         result = subprocess.run(
-            [sys.executable, ROOT / "sync.py", "inspect", path],
+            [sys.executable, ROOT / "sync.py", "inspect", self.root],
             check=True,
             text=True,
             capture_output=True,
