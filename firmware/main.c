@@ -10,6 +10,7 @@
 #include "em_timer.h"
 #include "em_usart.h"
 #include "ff.h"
+#include "pinouts.h"
 #include "timing.h"
 
 enum {
@@ -75,7 +76,6 @@ static uart_byte_t uart_bytes[UART_QUEUE];
 static marker_t markers[EDGE_QUEUE];
 static volatile uint32_t audio_head, audio_tail, edge_head, edge_tail, uart_head, uart_tail;
 static volatile uint32_t faults, uart_loss, pulse_sequence, wraps;
-static volatile bool stop_requested;
 static uint64_t timer_base;
 static uint32_t last_wrap_cycles;
 static uint32_t queue_peak, worst_write_cycles;
@@ -102,10 +102,7 @@ static void set_failure(const char *error) {
     if (!failure) failure = error;
 }
 
-void AudioMoth_handleSwitchInterrupt(void) {
-    if (AudioMoth_getSwitchPosition() == AM_SWITCH_USB) stop_requested = true;
-}
-
+void AudioMoth_handleSwitchInterrupt(void) { }
 void AudioMoth_handleMicrophoneChangeInterrupt(void) { }
 void AudioMoth_handleMicrophoneInterrupt(int16_t sample) { (void)sample; }
 void AudioMoth_timezoneRequested(int32_t *hours, int32_t *minutes) {
@@ -465,10 +462,12 @@ static void begin_recording(edge_t edge, uint32_t utc) {
     AudioMoth_setRedLED(true);
 }
 
-static void handle_edges(void) {
-    while (edge_tail != edge_head && !failure) {
-        __DMB();
+static void handle_uart(uint32_t ready, uint32_t before_sequence);
+
+static void handle_edges(uint32_t ready, uint32_t uart_ready) {
+    while (edge_tail != ready && !failure) {
         edge_t edge = edges[edge_tail % EDGE_QUEUE];
+        __DMB();
         ++edge_tail;
         if (marker_head - marker_tail == EDGE_QUEUE) {
             set_failure("PPS marker queue overflow");
@@ -477,6 +476,9 @@ static void handle_edges(void) {
         markers[marker_head++ % EDGE_QUEUE] = (marker_t){sample_at_or_after(edge.ticks), edge.high};
 
         if (!edge.high) continue;
+        /* Apply any RMC received before this edge before predicting its time. */
+        handle_uart(uart_ready, edge.sequence);
+        if (failure) return;
         recent_pulses[edge.sequence % RECENT_PULSES] = edge;
         uint32_t utc = gps_predict(&gps_time, edge.sequence, edge.ticks);
         if (!started && utc) {
@@ -510,7 +512,7 @@ static void accept_rmc(uint32_t utc, uint32_t sequence) {
     add_anchor(current, anchor);
 }
 
-static void handle_uart(void) {
+static void handle_uart(uint32_t ready, uint32_t before_sequence) {
     static uint32_t sentence_sequence, losses_seen;
     static size_t length;
     static char sentence[128];
@@ -521,9 +523,10 @@ static void handle_uart(void) {
         gps_time.consecutive = 0;
     }
 
-    while (uart_tail != uart_head && !failure) {
-        __DMB();
+    while (uart_tail != ready && !failure) {
         uart_byte_t entry = uart_bytes[uart_tail % UART_QUEUE];
+        if (entry.sequence >= before_sequence) break;
+        __DMB();
         ++uart_tail;
         if (entry.byte == '$') {
             sentence_sequence = entry.sequence;
@@ -637,17 +640,30 @@ int main(void) {
     uint32_t started_wait, now;
     AudioMoth_getTime(&started_wait, NULL);
     uint32_t last_audio_head = 0, last_progress_wrap = 0;
-    while (!failure && !done && !stop_requested && !faults) {
-        handle_edges();
-        handle_uart();
+    while (!failure && !done && !faults) {
+        /* PA8 owns EXTI8 during capture, so PD8 switch changes are polled. */
+        if (AudioMoth_getSwitchPosition() == AM_SWITCH_USB) {
+            set_failure("Recording cancelled by USB switch");
+            break;
+        }
+
+        /* Snapshot the queues together. TIMER3 publishes edges before DMA
+           publishes their samples or UART associates a byte with the edge. */
+        __disable_irq();
+        uint32_t audio_ready = audio_head, edge_ready = edge_head, uart_ready = uart_head;
+        __DMB();
+        __enable_irq();
+        handle_edges(edge_ready, uart_ready);
+        handle_uart(uart_ready, UINT32_MAX);
+        if (failure || faults) break;
         uint64_t consumed = (uint64_t)audio_tail * DMA_SAMPLES;
         if (closing && (has_end_anchor(closing) || consumed >= closing->end + 2 * SAMPLE_RATE)) {
             if (!close_segment(closing, true)) set_failure("Could not finalize WAV");
             closing = NULL;
             done = waiting_for_final_anchor;
+            if (done || failure) break;
         }
-        if (audio_tail != audio_head) {
-            __DMB();
+        if (audio_tail != audio_ready) {
             consume_block(audio_tail);
             __DMB();
             ++audio_tail;
@@ -676,7 +692,6 @@ int main(void) {
 
     stop_capture();
     if (faults) set_failure("Capture stopped after ADC, DMA, PPS, or buffer error");
-    if (stop_requested) set_failure("Recording cancelled by USB switch");
     if (sd_ok) {
         bool data_ok = !current || flush_pcm();
         if (current && !close_segment(current, false)) data_ok = false;
@@ -692,6 +707,10 @@ int main(void) {
         AudioMoth_feedWatchdog();
         AudioMoth_delay(100);
     }
+    GPIO_IntConfig(SWITCH_2_GPIOPORT, SWITCH_2_SENSE, true, true, true);
+    GPIO_IntClear(1u << SWITCH_2_SENSE);
+    NVIC_ClearPendingIRQ(GPIO_EVEN_IRQn);
+    NVIC_EnableIRQ(GPIO_EVEN_IRQn);
     AudioMoth_handleUSB();
     return 0;
 }
