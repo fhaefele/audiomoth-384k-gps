@@ -272,8 +272,9 @@ static bool setup_capture(void) {
 
     NVIC_SetPriorityGrouping(0);
     NVIC_SetPriority(TIMER3_IRQn, 0);
-    NVIC_SetPriority(DMA_IRQn, 1);
-    NVIC_SetPriority(UART1_RX_IRQn, 2);
+    /* UART can fill its receive FIFO during a DMA block copy to external SRAM. */
+    NVIC_SetPriority(UART1_RX_IRQn, 1);
+    NVIC_SetPriority(DMA_IRQn, 2);
     TIMER_IntClear(TIMER3, _TIMER_IF_MASK);
     TIMER_IntEnable(TIMER3, CAPTURE_FLAGS);
     NVIC_EnableIRQ(TIMER3_IRQn);
