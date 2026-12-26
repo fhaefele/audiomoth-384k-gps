@@ -64,6 +64,28 @@ static void check_timing_coverage(void) {
     assert(bracketed_samples(points, 4, first, cut) == SAMPLE_RATE);
 }
 
+static void check_short_final_part(void) {
+    /* A -100 ppm recorder ends both parts just after the respective pulse.
+       RMC arrives 100 ms later. The previous file still needs pulse 6
+       when the one-second final part finishes writing PCM. */
+    anchor_t points[8];
+    for (unsigned i = 0; i < 8; ++i) {
+        int64_t ticks = (int64_t)i * (CLOCK_HZ - CLOCK_HZ / 10000);
+        points[i] = (anchor_t){ticks, 1800000000 + i, ANCHOR_VALID, i + 1};
+    }
+    const uint32_t split = 5 * SAMPLE_RATE, end = 6 * SAMPLE_RATE;
+    assert(bracketed_samples(points, 6, 0, split) == split - 192);
+    assert(!segment_ready_to_close(split, end, &points[5]));
+    assert(!segment_ready_to_close(end, end, &points[5]));
+    uint32_t rmc6 = (uint32_t)sample_at_or_after(points[6].ticks) + SAMPLE_RATE / 10;
+    assert(segment_ready_to_close(split, rmc6, &points[6]));
+    assert(!segment_ready_to_close(end, rmc6, &points[6]));
+    assert(segment_ready_to_close(end, rmc6 + SAMPLE_RATE, &points[7]));
+    assert(bracketed_samples(points, 7, 0, split) == split);
+    assert(bracketed_samples(points + 5, 3, split, end - split) == end - split);
+    assert(segment_ready_to_close(end, end + 2 * SAMPLE_RATE, NULL));
+}
+
 static void check_pulse_clock(void) {
     const int64_t start = INT64_C(10000000000) * SAMPLE_TICKS;
     const uint32_t utc = 1800000000;
@@ -135,6 +157,7 @@ int main(int argc, char **argv) {
     check_adc_cadence(last_block - 511);
     check_dma_ring();
     check_timing_coverage();
+    check_short_final_part();
     check_pulse_clock();
     uint32_t utc;
     assert(utc_seconds(2027, 1, 15, 20, 0, 0, &utc) && utc == 1800043200);

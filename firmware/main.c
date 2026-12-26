@@ -94,7 +94,7 @@ static unsigned pps_level;
 static bool invert_microphone;
 static uint64_t device_id, session_id, wanted_end, samples_written, samples_bracketed;
 static uint32_t start_utc, segment_number, staging_count, references;
-static bool started, done, waiting_for_final_anchor;
+static bool started, waiting_for_final_anchor;
 static bool capture_active;
 static const char *failure;
 static anchor_t last_anchor;
@@ -541,10 +541,8 @@ static bool close_segment(segment_t *segment, bool complete) {
     return true;
 }
 
-static bool has_end_anchor(const segment_t *segment) {
-    if (!segment || !segment->anchor_count) return false;
-    const anchor_t *last = &segment->anchors[segment->anchor_count - 1];
-    return last->ticks >= (int64_t)(segment->end * SAMPLE_TICKS);
+static const anchor_t *segment_last_anchor(const segment_t *segment) {
+    return segment->anchor_count ? &segment->anchors[segment->anchor_count - 1] : NULL;
 }
 
 static void begin_recording(edge_t edge, uint32_t utc) {
@@ -609,7 +607,9 @@ static void accept_rmc(uint32_t utc, uint32_t sequence) {
     last_anchor_available = true;
     ++references;
 
-    if (closing && !has_end_anchor(closing)) add_anchor(closing, anchor);
+    if (closing && !segment_ready_to_close(closing->end, 0, segment_last_anchor(closing))) {
+        add_anchor(closing, anchor);
+    }
     add_anchor(current, anchor);
 }
 
@@ -645,18 +645,18 @@ static void rotate_segment(void) {
         set_failure("SD write failed during WAV rollover");
         return;
     }
-    if (closing) {
-        if (!close_segment(closing, true)) {
-            set_failure("Could not finalize previous WAV");
-            return;
-        }
-    }
-    closing = current;
-    current = NULL;
-    if (closing->end >= wanted_end) {
+    if (current->end == wanted_end) {
+        /* A one-second last part can finish while the preceding part still
+           needs a delayed RMC. Keep both anchor tables live during post-roll. */
         waiting_for_final_anchor = true;
         return;
     }
+    if (closing) {
+        /* Full parts last at least five seconds, longer than the RMC timeout. */
+        set_failure("Previous WAV still pending at rollover");
+        return;
+    }
+    closing = current;
 
     current = closing == &segments[0] ? &segments[1] : &segments[0];
     ++segment_number;
@@ -692,12 +692,12 @@ static void consume_block(uint32_t block) {
             uint64_t next_marker = (uint64_t)markers[marker_tail % EDGE_QUEUE].sample;
             if (next_marker < end) end = next_marker;
         }
-        if (current && index >= current->end) {
+        if (current && !waiting_for_final_anchor && index >= current->end) {
             rotate_segment();
             if (failure) return;
         }
         if (current && index < current->first && end > current->first) end = current->first;
-        if (current && index >= current->first) {
+        if (current && !waiting_for_final_anchor && index >= current->first) {
             if (end > current->end) end = current->end;
             uint64_t space = index + WRITE_SAMPLES - staging_count;
             if (end > space) end = space;
@@ -734,7 +734,7 @@ int main(void) {
     uint32_t started_wait, now;
     AudioMoth_getTime(&started_wait, NULL);
     uint32_t last_audio_head = 0, last_progress_wrap = 0, losses_seen = 0;
-    while (!failure && !done && !faults) {
+    while (!failure && !faults) {
         if (DMA->IF & DMA_IF_ERR) {
             capture_fault(FAULT_DMA);
             break;
@@ -774,11 +774,16 @@ int main(void) {
         handle_uart(uart_ready, UINT32_MAX);
         if (failure || faults) break;
         uint64_t consumed = (uint64_t)audio_tail * DMA_SAMPLES;
-        if (closing && (has_end_anchor(closing) || consumed >= closing->end + 2 * SAMPLE_RATE)) {
+        if (closing && segment_ready_to_close(closing->end, consumed, segment_last_anchor(closing))) {
             if (!close_segment(closing, true)) set_failure("Could not finalize WAV");
             closing = NULL;
-            done = waiting_for_final_anchor;
-            if (done || failure) break;
+            if (failure) break;
+        }
+        if (waiting_for_final_anchor && !closing &&
+            segment_ready_to_close(current->end, consumed, segment_last_anchor(current))) {
+            if (!close_segment(current, true)) set_failure("Could not finalize last WAV");
+            current = NULL;
+            break;
         }
         if (audio_tail != audio_ready) {
             consume_block(audio_tail);

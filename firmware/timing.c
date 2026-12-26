@@ -170,6 +170,11 @@ static bool consecutive_pulses(uint32_t first_sequence, int64_t first_ticks,
     return sequence - first_sequence == 1 && elapsed_valid(ticks - first_ticks, 1);
 }
 
+bool segment_ready_to_close(uint64_t end, uint64_t consumed, const anchor_t *last) {
+    return consumed >= end + 2 * SAMPLE_RATE ||
+           (last && last->ticks >= (int64_t)(end * SAMPLE_TICKS));
+}
+
 /* Count only PCM in the file, excluding the extra anchors on either side
    of a rollover. Use the same one-second rule as sync.py good_intervals. */
 uint32_t bracketed_samples(const anchor_t *anchors, uint32_t count,
