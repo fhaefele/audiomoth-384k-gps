@@ -16,17 +16,15 @@ static void check_rmc(const char *payload, bool accepted, uint32_t expected) {
     assert(!parse_rmc_utc(sentence, &utc));
 }
 
-static void check_adc_cadence(void) {
-    assert(CLOCK_HZ == SAMPLE_RATE * SAMPLE_TICKS);
-    assert(ADC_CONVERSION_TICKS < SAMPLE_TICKS);
-    const uint32_t blocks[] = {1, 4, 5, 4194, 4195, 28800u * SAMPLE_RATE / (uint64_t)DMA_SAMPLES};
-    for (size_t i = 0; i < sizeof(blocks) / sizeof(blocks[0]); ++i) {
-        uint32_t block = blocks[i];
+static void check_adc_cadence(uint32_t first_block) {
+    /* Each block advances TIMER3 by 16,000 counts, giving 512 alignments
+       with its 16-bit rollover. */
+    for (uint32_t block = first_block; block < first_block + 512; ++block) {
         int64_t trigger = (int64_t)block * DMA_SAMPLES * SAMPLE_TICKS;
         int64_t completion = trigger + ADC_CONVERSION_TICKS;
         for (int jitter = -16; jitter <= 16; ++jitter) {
             uint64_t observed = (completion + jitter) / CAPTURE_DIVIDER;
-            uint64_t now = observed + 20;
+            uint64_t now = observed + 256;
             int64_t phase = adc_block_phase(extend_capture(now, (uint16_t)observed), block);
             assert(adc_block_phase_valid(phase));
 
@@ -79,7 +77,13 @@ static void write_fixture(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    check_adc_cadence();
+    assert(CLOCK_HZ == SAMPLE_RATE * SAMPLE_TICKS);
+    assert(ADC_CONVERSION_TICKS == 112);
+    assert(ADC_CONVERSION_TICKS < SAMPLE_TICKS);
+    const uint32_t last_block = UINT64_C(28800) * SAMPLE_RATE / DMA_SAMPLES;
+    assert(last_block == 10800000);
+    check_adc_cadence(1);
+    check_adc_cadence(last_block - 511);
     check_dma_ring();
     uint32_t utc;
     assert(utc_seconds(2027, 1, 15, 20, 0, 0, &utc) && utc == 1800043200);
