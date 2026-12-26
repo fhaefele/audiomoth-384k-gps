@@ -540,6 +540,19 @@ def delay_us(
     return (peak - max_lag) * 1e6 / (RATE * oversampling)
 
 
+def validate_bench_wav(path: Path, frames: int) -> None:
+    """Validate every file on the UTC grid, even outside sampled windows."""
+    with wave.open(str(path), "rb") as wav:
+        if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (RATE, 1, 2):
+            raise ValueError(f"{path}: expected mono 384 kHz PCM16")
+        if wav.getnframes() != frames:
+            raise ValueError(f"{path}: length disagrees with UTC grid report")
+        # An interrupted copy can retain the original length in its header.
+        wav.setpos(frames - 1)
+        if len(wav.readframes(1)) != 2:
+            raise ValueError(f"{path}: truncated bench WAV")
+
+
 def measure(
     report: list[dict], directory: Path, windows: int, low: int, high: int
 ) -> list[dict]:
@@ -574,6 +587,7 @@ def measure(
                 raise ValueError(f"{path}: invalid UTC grid range")
             if table and start < table[-1][1]:
                 raise ValueError(f"{path}: overlapping or unordered UTC grid ranges")
+            validate_bench_wav(path, stop - start)
             table.append((start, stop, path))
             boundaries.update((start, stop))
         tables.append(table)
@@ -607,32 +621,14 @@ def measure(
     }
     dropped = dict.fromkeys(results, 0)
     skipped = 0
-    verified_paths = set()
     for start, available, files in spans:
         for index in selected:
             if not skipped <= index < skipped + available:
                 continue
             sample = start + (index - skipped) * size
             transforms = []
-            for first, end, path in files:
+            for first, _, path in files:
                 with wave.open(str(path), "rb") as wav:
-                    if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (
-                        RATE,
-                        1,
-                        2,
-                    ):
-                        raise ValueError(f"{path}: expected mono 384 kHz PCM16")
-                    if path not in verified_paths:
-                        if wav.getnframes() != end - first:
-                            raise ValueError(
-                                f"{path}: length disagrees with UTC grid report"
-                            )
-                        # The header can still claim the original length after
-                        # an interrupted copy. Check beyond the chosen windows.
-                        wav.setpos(wav.getnframes() - 1)
-                        if len(wav.readframes(1)) != 2:
-                            raise ValueError(f"{path}: truncated bench WAV")
-                        verified_paths.add(path)
                     wav.setpos(sample - first)
                     data = np.frombuffer(wav.readframes(size), dtype="<i2")
                 if len(data) != size:

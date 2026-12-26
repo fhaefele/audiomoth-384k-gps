@@ -178,6 +178,7 @@ class OfflineTests(unittest.TestCase):
         item["samples"] -= 1
         with self.assertRaisesRegex(ValueError, "length disagrees"):
             measure(report, self.root, 1, 20_000, 160_000)
+        item["samples"] += 1
         item["file"] = report[0]["files"][0]["file"]
         with self.assertRaisesRegex(ValueError, "repeated WAV"):
             measure(report, self.root, 1, 20_000, 160_000)
@@ -218,6 +219,20 @@ class OfflineTests(unittest.TestCase):
         # One window selects the middle third. Keep that window and the
         # original header, but remove the last third of the PCM.
         path.write_bytes(path.read_bytes()[:-8192])
+        with self.assertRaisesRegex(ValueError, "truncated bench WAV"):
+            measure(report, self.root, 1, 20_000, 160_000)
+
+    def test_bench_checks_files_without_selected_windows(self) -> None:
+        report = self.bench_report(np.zeros(4096), [0] * 4)
+        for entry in report:
+            item = entry["files"][0]
+            path = self.root / item["file"]
+            second = self.root / f"part2-{path.name}"
+            second.write_bytes(path.read_bytes())
+            entry["files"].append(dict(item, file=second.name, offset_samples=4096))
+        # A single measurement window will use the second part on all devices.
+        first = self.root / report[0]["files"][0]["file"]
+        first.write_bytes(first.read_bytes()[:-2])
         with self.assertRaisesRegex(ValueError, "truncated bench WAV"):
             measure(report, self.root, 1, 20_000, 160_000)
 
