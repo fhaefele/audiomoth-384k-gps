@@ -5,6 +5,7 @@
 #include "audiomoth.h"
 #include "em_adc.h"
 #include "em_cmu.h"
+#include "em_dma.h"
 #include "em_gpio.h"
 #include "em_prs.h"
 #include "em_timer.h"
@@ -106,6 +107,9 @@ static void set_failure(const char *error) {
 
 static void capture_fault(uint32_t flags) {
     __atomic_fetch_or(&faults, flags, __ATOMIC_RELAXED);
+    /* A pending ADC request can repeatedly assert CH0DONE when both DMA
+       descriptors are exhausted. Let the foreground finalize the recording. */
+    DMA_IntDisable(DMA_IEN_CH0DONE);
 }
 
 static int16_t *audio_slot(uint32_t block) {
@@ -184,8 +188,7 @@ void TIMER3_IRQHandler(void) {
         timer_base += TIMER_WRAP_TICKS;
         ++wraps;
     }
-    if ((flags & (TIMER_IF_ICBOF0 | TIMER_IF_ICBOF1 | TIMER_IF_ICBOF2)) ||
-        (TIMER3->STATUS & (TIMER_STATUS_CCVBV0 | TIMER_STATUS_CCVBV1 | TIMER_STATUS_CCVBV2))) {
+    if (flags & (TIMER_IF_ICBOF0 | TIMER_IF_ICBOF1 | TIMER_IF_ICBOF2)) {
         capture_fault(FAULT_TIMER);
     }
     if (!(flags & (TIMER_IF_CC0 | TIMER_IF_CC1 | TIMER_IF_CC2))) return;
@@ -193,6 +196,15 @@ void TIMER3_IRQHandler(void) {
     uint16_t adc = flags & TIMER_IF_CC0 ? TIMER_CaptureGet(TIMER3, 0) : 0;
     uint16_t rising = flags & TIMER_IF_CC1 ? TIMER_CaptureGet(TIMER3, 1) : 0;
     uint16_t falling = flags & TIMER_IF_CC2 ? TIMER_CaptureGet(TIMER3, 2) : 0;
+    /* A second capture can share the same interrupt flag. Only check FIFOs
+       popped above, since a different channel may just have received an edge. */
+    uint32_t status = TIMER3->STATUS;
+    if (((flags & TIMER_IF_CC0) && (status & TIMER_STATUS_ICV0)) ||
+        ((flags & TIMER_IF_CC1) && (status & TIMER_STATUS_ICV1)) ||
+        ((flags & TIMER_IF_CC2) && (status & TIMER_STATUS_ICV2))) {
+        capture_fault(FAULT_TIMER);
+        return;
+    }
     uint16_t now = TIMER_CounterGet(TIMER3);
     uint64_t now_extended = timer_base + now;
     if ((TIMER3->IF & TIMER_IF_OF) && now < TIMER_WRAP_TICKS / 2) {
@@ -277,6 +289,9 @@ static bool setup_capture(void) {
     (void)ADC_DataSingleGet(ADC0);
     ADC_IntClear(ADC0, ADC_IF_SINGLE | ADC_IF_SINGLEOF);
     AudioMoth_initialiseDirectMemoryAccess(audio_slot(0), audio_slot(1), DMA_SAMPLES);
+    /* The SDK IRQ dispatcher treats every enabled flag as a channel index.
+       Keep the bus error latched for our checks, outside that dispatcher. */
+    DMA_IntDisable(DMA_IEN_ERR);
 
     GPIO_PinModeSet(gpioPortA, 8, gpioModeInputPull, false);
     GPIO_IntConfig(gpioPortA, 8, false, false, false);
@@ -730,8 +745,17 @@ int main(void) {
         __disable_irq();
         uint32_t audio_ready = audio_head, edge_ready = edge_head, uart_ready = uart_head;
         if (audio_ready > verified_blocks) audio_ready = verified_blocks;
+        uint32_t progress_wrap = wraps;
         __DMB();
         __enable_irq();
+        /* Compare counters from the same instant, before potentially slow SD I/O. */
+        if (audio_ready != last_audio_head) {
+            last_audio_head = audio_ready;
+            last_progress_wrap = progress_wrap;
+        } else if (progress_wrap - last_progress_wrap > 10) {
+            set_failure("ADC cadence or DMA stopped producing verified blocks");
+            break;
+        }
         handle_edges(edge_ready, uart_ready);
         handle_uart(uart_ready, UINT32_MAX);
         if (failure || faults) break;
@@ -759,12 +783,6 @@ int main(void) {
         uint64_t last_reference = last_anchor_available ? (uint64_t)sample_at_or_after(last_anchor.ticks) : 0;
         if (!started && consumed >= last_reference + 120 * (uint64_t)SAMPLE_RATE) {
             set_failure("No validated PPS/NMEA mapping within 120 seconds");
-        }
-        if (audio_ready != last_audio_head) {
-            last_audio_head = audio_ready;
-            last_progress_wrap = wraps;
-        } else if (wraps - last_progress_wrap > 10) {
-            set_failure("ADC cadence or DMA stopped producing verified blocks");
         }
     }
 
