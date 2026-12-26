@@ -553,7 +553,7 @@ def measure(
     size = 4096
     tables = []
     boundaries = set()
-    seen_paths = set()
+    seen_files = set()
     for entry in report:
         if entry["rate_hz"] != RATE:
             raise ValueError("bench input must use the 384 kHz UTC grid")
@@ -565,9 +565,11 @@ def measure(
             if name.name != str(name):
                 raise ValueError("bench report must use local WAV filenames")
             path = directory / name
-            if path.resolve() in seen_paths:
+            info = path.stat()
+            identity = (info.st_dev, info.st_ino) if info.st_ino else path.resolve()
+            if identity in seen_files:
                 raise ValueError(f"{path}: repeated WAV in bench report")
-            seen_paths.add(path.resolve())
+            seen_files.add(identity)
             if not 0 <= item["offset_samples"] < RATE or stop <= start:
                 raise ValueError(f"{path}: invalid UTC grid range")
             if table and start < table[-1][1]:
