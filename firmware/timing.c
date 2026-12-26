@@ -150,6 +150,26 @@ static bool consecutive_pulses(uint32_t first_sequence, int64_t first_ticks,
            elapsed <= CLOCK_HZ + CLOCK_HZ / 1000;
 }
 
+/* Count only PCM in the file, excluding the extra anchors on either side
+   of a rollover. Use the same one-second rule as sync.py good_intervals. */
+uint32_t bracketed_samples(const anchor_t *anchors, uint32_t count,
+                           uint64_t first, uint32_t written) {
+    int64_t end = (int64_t)first + written;
+    uint32_t covered = 0;
+    for (uint32_t i = 1; i < count; ++i) {
+        const anchor_t *a = &anchors[i - 1], *b = &anchors[i];
+        if (a->flags != ANCHOR_VALID || b->flags != ANCHOR_VALID ||
+            a->utc + 1 != b->utc ||
+            !consecutive_pulses(a->sequence, a->ticks, b->sequence, b->ticks)) continue;
+        int64_t left = sample_at_or_after(a->ticks);
+        int64_t right = sample_at_or_after(b->ticks);
+        if (left < (int64_t)first) left = (int64_t)first;
+        if (right > end) right = end;
+        if (right > left) covered += (uint32_t)(right - left);
+    }
+    return covered;
+}
+
 bool gps_label(gps_time_t *time, uint32_t sequence, int64_t ticks, uint32_t utc) {
     if (time->consecutive && sequence <= time->sequence) return false;
     bool continuous = time->consecutive && time->utc + 1 == utc &&

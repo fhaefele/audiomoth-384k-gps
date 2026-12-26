@@ -61,6 +61,8 @@ static inline bool dma_ring_can_advance(uint32_t queued, uint32_t slots) {
 }
 
 int64_t sample_at_or_after(int64_t ticks);
+uint32_t bracketed_samples(const anchor_t *anchors, uint32_t count,
+                           uint64_t first, uint32_t written);
 bool gps_label(gps_time_t *time, uint32_t sequence, int64_t ticks, uint32_t utc);
 uint32_t gps_predict(const gps_time_t *time, uint32_t sequence, int64_t ticks);
 int16_t microphone_word(int16_t adc, bool invert, bool pps_high);

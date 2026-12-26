@@ -85,7 +85,7 @@ static uint32_t queue_peak, worst_write_cycles;
 static uint32_t marker_head, marker_tail;
 static unsigned pps_level;
 static bool invert_microphone;
-static uint64_t device_id, session_id, wanted_end, samples_written;
+static uint64_t device_id, session_id, wanted_end, samples_written, samples_bracketed;
 static uint32_t start_utc, segment_number, staging_count, references;
 static bool started, done, waiting_for_final_anchor;
 static bool capture_active;
@@ -383,34 +383,39 @@ static bool write_bytes(FIL *file, const void *data, UINT size) {
     return result == FR_OK && written == size;
 }
 
-static void status_file(const char *message) {
-    FIL file;
-    if (f_open(&file, "STATUS.TXT", FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) return;
-    char sample_count[24];
-    if (samples_written >= 1000000000u) {
-        snprintf(sample_count, sizeof(sample_count), "%lu%09lu",
-                 (unsigned long)(samples_written / 1000000000u),
-                 (unsigned long)(samples_written % 1000000000u));
+/* newlib-nano does not support long long in printf. */
+static void format_count(char text[24], uint64_t count) {
+    if (count >= 1000000000u) {
+        snprintf(text, 24, "%lu%09lu", (unsigned long)(count / 1000000000u),
+                 (unsigned long)(count % 1000000000u));
     } else {
-        snprintf(sample_count, sizeof(sample_count), "%lu", (unsigned long)samples_written);
+        snprintf(text, 24, "%lu", (unsigned long)count);
     }
+}
+
+static bool status_file(const char *message) {
+    FIL file;
+    if (f_open(&file, "STATUS.TXT", FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) return false;
+    char sample_count[24], bracketed[24];
+    format_count(sample_count, samples_written);
+    format_count(bracketed, samples_bracketed);
     char line[512];
     int length = snprintf(line, sizeof(line),
                           "%s\r\ncapture_flags=%lu\r\nuart_losses=%lu\r\n"
                           "pps_edges=%lu\r\nutc_anchors=%lu\r\n"
                           "dma_blocks=%lu\r\nverified_adc_blocks=%lu\r\n"
                           "first_adc_phase_ticks=%ld\r\nlast_adc_phase_ticks=%ld\r\n"
-                          "samples_written=%s\r\n"
+                          "samples_written=%s\r\nsamples_bracketed=%s\r\n"
                           "queue_peak=%lu/%u\r\nlongest_write_us=%lu\r\n",
                           message, (unsigned long)faults, (unsigned long)uart_loss,
                           (unsigned long)pulse_sequence, (unsigned long)references,
                           (unsigned long)audio_head, (unsigned long)verified_blocks,
                           (long)first_block_phase, (long)last_block_phase,
-                          sample_count,
+                          sample_count, bracketed,
                           (unsigned long)queue_peak, RING_BLOCKS - 2,
                           (unsigned long)(worst_write_cycles / (CLOCK_HZ / 1000000)));
-    if (length > 0 && length < (int)sizeof(line)) write_bytes(&file, line, (UINT)length);
-    f_close(&file);
+    bool ok = length > 0 && length < (int)sizeof(line) && write_bytes(&file, line, (UINT)length);
+    return f_close(&file) == FR_OK && ok;
 }
 
 static bool read_settings(void) {
@@ -521,7 +526,12 @@ static bool close_segment(segment_t *segment, bool complete) {
     FRESULT closed = f_close(&segment->file);
     segment->open = false;
     if (!ok || closed != FR_OK) return false;
-    return f_rename(segment->partial, segment->final) == FR_OK && length_ok;
+    if (f_rename(segment->partial, segment->final) != FR_OK || !length_ok) return false;
+    if (complete) {
+        samples_bracketed += bracketed_samples(segment->anchors, segment->anchor_count,
+                                              segment->first, segment->written);
+    }
+    return true;
 }
 
 static bool has_end_anchor(const segment_t *segment) {
@@ -794,7 +804,10 @@ int main(void) {
         if (current && !close_segment(current, false)) data_ok = false;
         if (closing && !close_segment(closing, false)) data_ok = false;
         if (!data_ok) set_failure("Could not save final WAV data");
-        status_file(failure ? failure : "Recording complete");
+        if (samples_bracketed != samples_written) {
+            set_failure("Audio saved with gaps in GPS timing");
+        }
+        if (!status_file(failure ? failure : "Recording complete")) set_failure("Cannot save STATUS.TXT");
         AudioMoth_disableFileSystem();
     }
 

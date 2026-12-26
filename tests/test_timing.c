@@ -38,6 +38,32 @@ static void check_adc_cadence(uint32_t first_block) {
     }
 }
 
+static void check_timing_coverage(void) {
+    /* A long pre-roll, a fractional PPS, and a file split between pulses. */
+    const uint64_t first = UINT64_C(10000000000);
+    int64_t tick = (int64_t)first * SAMPLE_TICKS - 37;
+    anchor_t points[] = {
+        {tick - CLOCK_HZ, 99, ANCHOR_VALID, 9},
+        {tick, 100, ANCHOR_VALID, 10},
+        {tick + CLOCK_HZ, 101, ANCHOR_VALID, 11},
+        {tick + 2 * CLOCK_HZ, 102, ANCHOR_VALID, 12},
+    };
+    assert(bracketed_samples(points, 0, first, SAMPLE_RATE) == 0);
+    assert(bracketed_samples(points, 2, first, SAMPLE_RATE) == 0);
+    uint32_t cut = SAMPLE_RATE + 79;
+    assert(bracketed_samples(points, 4, first, cut) == cut);
+    assert(bracketed_samples(points + 2, 2, first + cut, SAMPLE_RATE) == SAMPLE_RATE - 79);
+    assert(bracketed_samples(points, 3, first, cut) == SAMPLE_RATE);
+    ++points[3].utc;
+    assert(bracketed_samples(points, 4, first, cut) == SAMPLE_RATE);
+    --points[3].utc;
+    ++points[3].sequence;
+    assert(bracketed_samples(points, 4, first, cut) == SAMPLE_RATE);
+    --points[3].sequence;
+    points[3].ticks += CLOCK_HZ / 1000 + 1;
+    assert(bracketed_samples(points, 4, first, cut) == SAMPLE_RATE);
+}
+
 static void check_dma_ring(void) {
     enum { SLOTS = 8 };
     /* Start before a physical ring wrap and let the writer stall. */
@@ -85,6 +111,7 @@ int main(int argc, char **argv) {
     check_adc_cadence(1);
     check_adc_cadence(last_block - 511);
     check_dma_ring();
+    check_timing_coverage();
     uint32_t utc;
     assert(utc_seconds(2027, 1, 15, 20, 0, 0, &utc) && utc == 1800043200);
     assert(utc_seconds(2024, 2, 29, 23, 59, 59, &utc));
