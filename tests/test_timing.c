@@ -38,6 +38,77 @@ static void check_adc_cadence(uint32_t first_block) {
     }
 }
 
+static void check_timing_coverage(void) {
+    /* A long pre-roll, a fractional PPS, and a file split between pulses. */
+    const uint64_t first = UINT64_C(10000000000);
+    int64_t tick = (int64_t)first * SAMPLE_TICKS - 37;
+    anchor_t points[] = {
+        {tick - CLOCK_HZ, 99, ANCHOR_VALID, 9},
+        {tick, 100, ANCHOR_VALID, 10},
+        {tick + CLOCK_HZ, 101, ANCHOR_VALID, 11},
+        {tick + 2 * CLOCK_HZ, 102, ANCHOR_VALID, 12},
+    };
+    assert(bracketed_samples(points, 0, first, SAMPLE_RATE) == 0);
+    assert(bracketed_samples(points, 2, first, SAMPLE_RATE) == 0);
+    uint32_t cut = SAMPLE_RATE + 79;
+    assert(bracketed_samples(points, 4, first, cut) == cut);
+    assert(bracketed_samples(points + 2, 2, first + cut, SAMPLE_RATE) == SAMPLE_RATE - 79);
+    assert(bracketed_samples(points, 3, first, cut) == SAMPLE_RATE);
+    ++points[3].utc;
+    assert(bracketed_samples(points, 4, first, cut) == SAMPLE_RATE);
+    --points[3].utc;
+    ++points[3].sequence;
+    assert(bracketed_samples(points, 4, first, cut) == SAMPLE_RATE);
+    --points[3].sequence;
+    points[3].ticks += CLOCK_HZ / 1000 + 1;
+    assert(bracketed_samples(points, 4, first, cut) == SAMPLE_RATE);
+}
+
+static void check_short_final_part(void) {
+    /* A -100 ppm recorder ends both parts just after the respective pulse.
+       RMC arrives 100 ms later. The previous file still needs pulse 6
+       when the one-second final part finishes writing PCM. */
+    anchor_t points[8];
+    for (unsigned i = 0; i < 8; ++i) {
+        int64_t ticks = (int64_t)i * (CLOCK_HZ - CLOCK_HZ / 10000);
+        points[i] = (anchor_t){ticks, 1800000000 + i, ANCHOR_VALID, i + 1};
+    }
+    const uint32_t split = 5 * SAMPLE_RATE, end = 6 * SAMPLE_RATE;
+    assert(bracketed_samples(points, 6, 0, split) == split - 192);
+    assert(!segment_ready_to_close(split, end, &points[5]));
+    assert(!segment_ready_to_close(end, end, &points[5]));
+    uint32_t rmc6 = (uint32_t)sample_at_or_after(points[6].ticks) + SAMPLE_RATE / 10;
+    assert(segment_ready_to_close(split, rmc6, &points[6]));
+    assert(!segment_ready_to_close(end, rmc6, &points[6]));
+    assert(segment_ready_to_close(end, rmc6 + SAMPLE_RATE, &points[7]));
+    assert(bracketed_samples(points, 7, 0, split) == split);
+    assert(bracketed_samples(points + 5, 3, split, end - split) == end - split);
+    assert(segment_ready_to_close(end, end + 2 * SAMPLE_RATE, NULL));
+}
+
+static void check_pulse_clock(void) {
+    const int64_t start = INT64_C(10000000000) * SAMPLE_TICKS;
+    const uint32_t utc = 1800000000;
+    pulse_clock_t clock = {start, utc};
+    /* Observe eight hours of PPS without UART. Lose one pulse after 20
+       minutes, then reacquire after a short second outage and a glitch. */
+    for (uint32_t i = 1; i <= 28800; ++i) {
+        if (i == 1201 || (i >= 3600 && i < 3605)) continue;
+        int64_t ticks = start + (int64_t)i * (CLOCK_HZ + CLOCK_HZ / 2000);
+        if (i == 3605) assert(!advance_pulse_clock(&clock, ticks - CLOCK_HZ / 4));
+        assert(advance_pulse_clock(&clock, ticks) == utc + i);
+    }
+    const uint32_t gaps[] = {1200, 28800};
+    for (unsigned i = 0; i < sizeof(gaps) / sizeof(gaps[0]); ++i) {
+        /* After this much missing PPS even a one-second slip can fit.
+           No later pulse can resolve the ambiguous label. */
+        clock = (pulse_clock_t){start, utc};
+        int64_t ticks = start + (int64_t)gaps[i] * CLOCK_HZ;
+        assert(!advance_pulse_clock(&clock, ticks));
+        assert(!advance_pulse_clock(&clock, ticks + CLOCK_HZ));
+    }
+}
+
 static void check_dma_ring(void) {
     enum { SLOTS = 8 };
     /* Start before a physical ring wrap and let the writer stall. */
@@ -85,6 +156,9 @@ int main(int argc, char **argv) {
     check_adc_cadence(1);
     check_adc_cadence(last_block - 511);
     check_dma_ring();
+    check_timing_coverage();
+    check_short_final_part();
+    check_pulse_clock();
     uint32_t utc;
     assert(utc_seconds(2027, 1, 15, 20, 0, 0, &utc) && utc == 1800043200);
     assert(utc_seconds(2024, 2, 29, 23, 59, 59, &utc));
@@ -134,7 +208,14 @@ int main(int argc, char **argv) {
     assert(!gps_label(&clock, 12, 3 * CLOCK_HZ + 350, 1800000003));
     assert(gps_label(&clock, 13, 4 * CLOCK_HZ + 360, 1800000004));
     assert(gps_predict(&clock, 14, 5 * CLOCK_HZ + 365) == 1800000005);
-
+    /* PPS disappears while RMC keeps arriving. A matching duplicate is
+       harmless. A different UTC for the same pulse must break lock. */
+    assert(!gps_label(&clock, 13, clock.ticks, 1800000004));
+    assert(gps_predict(&clock, 14, 5 * CLOCK_HZ + 365) == 1800000005);
+    assert(!gps_label(&clock, 13, clock.ticks, 1800000005));
+    assert(!gps_predict(&clock, 14, 5 * CLOCK_HZ + 365));
+    assert(!gps_label(&clock, 14, 6 * CLOCK_HZ + 370, 1800000006));
+    assert(gps_label(&clock, 15, 7 * CLOCK_HZ + 380, 1800000007));
     assert(microphone_word(1024, false, true) == 16385);
     assert(microphone_word(-2048, false, false) == -32768);
     assert(microphone_word(-2048, true, true) == 32753);

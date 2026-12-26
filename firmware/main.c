@@ -44,6 +44,12 @@ typedef struct {
 } edge_t;
 
 typedef struct {
+    int64_t ticks;
+    uint32_t sequence;
+    uint32_t expected_utc;
+} pulse_t;
+
+typedef struct {
     uint32_t sequence;
     uint8_t byte;
 } uart_byte_t;
@@ -72,7 +78,8 @@ static anchor_t *const anchor_buffers = (anchor_t *)(AM_EXTERNAL_SRAM_START_ADDR
 typedef char anchor_buffers_fit[2 * MAX_ANCHORS * sizeof(anchor_t) <= 16 * 1024 ? 1 : -1];
 
 static int16_t dma_discard[DMA_SAMPLES];
-static edge_t edges[EDGE_QUEUE], recent_pulses[RECENT_PULSES];
+static edge_t edges[EDGE_QUEUE];
+static pulse_t recent_pulses[RECENT_PULSES];
 static uart_byte_t uart_bytes[UART_QUEUE];
 static marker_t markers[EDGE_QUEUE];
 static volatile uint32_t audio_head, audio_tail, edge_head, edge_tail, uart_head, uart_tail;
@@ -85,18 +92,18 @@ static uint32_t queue_peak, worst_write_cycles;
 static uint32_t marker_head, marker_tail;
 static unsigned pps_level;
 static bool invert_microphone;
-static uint64_t device_id, session_id, wanted_end, samples_written;
+static uint64_t device_id, session_id, wanted_end, samples_written, samples_bracketed;
 static uint32_t start_utc, segment_number, staging_count, references;
-static bool started, done, waiting_for_final_anchor;
+static bool started, waiting_for_final_anchor;
 static bool capture_active;
 static const char *failure;
 static anchor_t last_anchor;
 static bool last_anchor_available;
-static uint32_t predicted_start_sequence;
-static uint32_t predicted_start_utc;
+static pulse_clock_t pulse_clock;
 static segment_t segments[2];
 static segment_t *current, *closing;
 static gps_time_t gps_time;
+static size_t sentence_length;
 static settings_t settings;
 static uint8_t firmware_version[AM_FIRMWARE_VERSION_LENGTH] = {0, 1, 0};
 static uint8_t firmware_description[AM_FIRMWARE_DESCRIPTION_LENGTH] = "384k GPS Prototype";
@@ -383,34 +390,39 @@ static bool write_bytes(FIL *file, const void *data, UINT size) {
     return result == FR_OK && written == size;
 }
 
-static void status_file(const char *message) {
-    FIL file;
-    if (f_open(&file, "STATUS.TXT", FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) return;
-    char sample_count[24];
-    if (samples_written >= 1000000000u) {
-        snprintf(sample_count, sizeof(sample_count), "%lu%09lu",
-                 (unsigned long)(samples_written / 1000000000u),
-                 (unsigned long)(samples_written % 1000000000u));
+/* newlib-nano does not support long long in printf. */
+static void format_count(char text[24], uint64_t count) {
+    if (count >= 1000000000u) {
+        snprintf(text, 24, "%lu%09lu", (unsigned long)(count / 1000000000u),
+                 (unsigned long)(count % 1000000000u));
     } else {
-        snprintf(sample_count, sizeof(sample_count), "%lu", (unsigned long)samples_written);
+        snprintf(text, 24, "%lu", (unsigned long)count);
     }
+}
+
+static bool status_file(const char *message) {
+    FIL file;
+    if (f_open(&file, "STATUS.TXT", FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) return false;
+    char sample_count[24], bracketed[24];
+    format_count(sample_count, samples_written);
+    format_count(bracketed, samples_bracketed);
     char line[512];
     int length = snprintf(line, sizeof(line),
                           "%s\r\ncapture_flags=%lu\r\nuart_losses=%lu\r\n"
                           "pps_edges=%lu\r\nutc_anchors=%lu\r\n"
                           "dma_blocks=%lu\r\nverified_adc_blocks=%lu\r\n"
                           "first_adc_phase_ticks=%ld\r\nlast_adc_phase_ticks=%ld\r\n"
-                          "samples_written=%s\r\n"
+                          "samples_written=%s\r\nsamples_bracketed=%s\r\n"
                           "queue_peak=%lu/%u\r\nlongest_write_us=%lu\r\n",
                           message, (unsigned long)faults, (unsigned long)uart_loss,
                           (unsigned long)pulse_sequence, (unsigned long)references,
                           (unsigned long)audio_head, (unsigned long)verified_blocks,
                           (long)first_block_phase, (long)last_block_phase,
-                          sample_count,
+                          sample_count, bracketed,
                           (unsigned long)queue_peak, RING_BLOCKS - 2,
                           (unsigned long)(worst_write_cycles / (CLOCK_HZ / 1000000)));
-    if (length > 0 && length < (int)sizeof(line)) write_bytes(&file, line, (UINT)length);
-    f_close(&file);
+    bool ok = length > 0 && length < (int)sizeof(line) && write_bytes(&file, line, (UINT)length);
+    return f_close(&file) == FR_OK && ok;
 }
 
 static bool read_settings(void) {
@@ -521,13 +533,16 @@ static bool close_segment(segment_t *segment, bool complete) {
     FRESULT closed = f_close(&segment->file);
     segment->open = false;
     if (!ok || closed != FR_OK) return false;
-    return f_rename(segment->partial, segment->final) == FR_OK && length_ok;
+    if (f_rename(segment->partial, segment->final) != FR_OK || !length_ok) return false;
+    if (complete) {
+        samples_bracketed += bracketed_samples(segment->anchors, segment->anchor_count,
+                                              segment->first, segment->written);
+    }
+    return true;
 }
 
-static bool has_end_anchor(const segment_t *segment) {
-    if (!segment || !segment->anchor_count) return false;
-    const anchor_t *last = &segment->anchors[segment->anchor_count - 1];
-    return last->ticks >= (int64_t)(segment->end * SAMPLE_TICKS);
+static const anchor_t *segment_last_anchor(const segment_t *segment) {
+    return segment->anchor_count ? &segment->anchors[segment->anchor_count - 1] : NULL;
 }
 
 static void begin_recording(edge_t edge, uint32_t utc) {
@@ -539,8 +554,7 @@ static void begin_recording(edge_t edge, uint32_t utc) {
     start_utc = utc;
     session_id = (uint64_t)utc << 32;
     wanted_end = (uint64_t)first + (uint64_t)settings.duration_seconds * SAMPLE_RATE;
-    predicted_start_sequence = edge.sequence;
-    predicted_start_utc = utc;
+    pulse_clock = (pulse_clock_t){edge.ticks, utc};
     current = &segments[0];
     if (!open_segment(current, (uint64_t)first, true)) {
         set_failure("Cannot create first WAV segment");
@@ -568,8 +582,9 @@ static void handle_edges(uint32_t ready, uint32_t uart_ready) {
         /* Apply any RMC received before this edge before predicting its time. */
         handle_uart(uart_ready, edge.sequence);
         if (failure) return;
-        recent_pulses[edge.sequence % RECENT_PULSES] = edge;
-        uint32_t utc = gps_predict(&gps_time, edge.sequence, edge.ticks);
+        uint32_t utc = started ? advance_pulse_clock(&pulse_clock, edge.ticks) :
+                                 gps_predict(&gps_time, edge.sequence, edge.ticks);
+        recent_pulses[edge.sequence % RECENT_PULSES] = (pulse_t){edge.ticks, edge.sequence, utc};
         if (!started && utc) {
             if (!settings.start_utc || settings.start_utc == utc) begin_recording(edge, utc);
             else if (settings.start_utc < utc) set_failure("Scheduled UTC start has already passed");
@@ -579,38 +594,28 @@ static void handle_edges(uint32_t ready, uint32_t uart_ready) {
 
 static void accept_rmc(uint32_t utc, uint32_t sequence) {
     if (!sequence) return;
-    edge_t edge = recent_pulses[sequence % RECENT_PULSES];
-    if (!edge.high || edge.sequence != sequence) return;
-    if (sequence == gps_time.sequence && utc != gps_time.utc) {
-        set_failure("Conflicting UTC labels for the same PPS edge");
+    pulse_t pulse = recent_pulses[sequence % RECENT_PULSES];
+    if (pulse.sequence != sequence || sequence < gps_time.sequence) return;
+    if (started && utc != pulse.expected_utc) {
+        /* A later RMC may still carry the previous edge number after PPS loss. */
+        gps_time.consecutive = 0;
         return;
     }
-    if (sequence <= gps_time.sequence) return;
-    bool consecutive = gps_label(&gps_time, sequence, edge.ticks, utc);
-    if (sequence == predicted_start_sequence && utc != predicted_start_utc) {
-        set_failure("NMEA disagreed with the scheduled start PPS");
-        return;
-    }
-    if (!consecutive) return;
-    anchor_t anchor = {edge.ticks, utc, ANCHOR_VALID, sequence};
+    if (!gps_label(&gps_time, sequence, pulse.ticks, utc)) return;
+    anchor_t anchor = {pulse.ticks, utc, ANCHOR_VALID, sequence};
     last_anchor = anchor;
     last_anchor_available = true;
     ++references;
 
-    if (closing && !has_end_anchor(closing)) add_anchor(closing, anchor);
+    if (closing && !segment_ready_to_close(closing->end, 0, segment_last_anchor(closing))) {
+        add_anchor(closing, anchor);
+    }
     add_anchor(current, anchor);
 }
 
 static void handle_uart(uint32_t ready, uint32_t before_sequence) {
-    static uint32_t sentence_sequence, losses_seen;
-    static size_t length;
+    static uint32_t sentence_sequence;
     static char sentence[128];
-
-    if (losses_seen != uart_loss) {
-        losses_seen = uart_loss;
-        length = 0;
-        gps_time.consecutive = 0;
-    }
 
     while (uart_tail != ready && !failure) {
         uart_byte_t entry = uart_bytes[uart_tail % UART_QUEUE];
@@ -620,17 +625,17 @@ static void handle_uart(uint32_t ready, uint32_t before_sequence) {
         if (entry.byte == '$') {
             sentence_sequence = entry.sequence;
             sentence[0] = '$';
-            length = 1;
-        } else if (length && (entry.byte == '\n' || entry.byte == '\r')) {
-            sentence[length] = 0;
+            sentence_length = 1;
+        } else if (sentence_length && (entry.byte == '\n' || entry.byte == '\r')) {
+            sentence[sentence_length] = 0;
             uint32_t utc;
             if (parse_rmc_utc(sentence, &utc)) accept_rmc(utc, sentence_sequence);
-            length = 0;
-        } else if (length && length < sizeof(sentence) - 1 &&
+            sentence_length = 0;
+        } else if (sentence_length && sentence_length < sizeof(sentence) - 1 &&
                    entry.byte >= ' ' && entry.byte <= '~') {
-            sentence[length++] = (char)entry.byte;
+            sentence[sentence_length++] = (char)entry.byte;
         } else {
-            length = 0;
+            sentence_length = 0;
         }
     }
 }
@@ -640,18 +645,18 @@ static void rotate_segment(void) {
         set_failure("SD write failed during WAV rollover");
         return;
     }
-    if (closing) {
-        if (!close_segment(closing, true)) {
-            set_failure("Could not finalize previous WAV");
-            return;
-        }
-    }
-    closing = current;
-    current = NULL;
-    if (closing->end >= wanted_end) {
+    if (current->end == wanted_end) {
+        /* A one-second last part can finish while the preceding part still
+           needs a delayed RMC. Keep both anchor tables live during post-roll. */
         waiting_for_final_anchor = true;
         return;
     }
+    if (closing) {
+        /* Full parts last at least five seconds, longer than the RMC timeout. */
+        set_failure("Previous WAV still pending at rollover");
+        return;
+    }
+    closing = current;
 
     current = closing == &segments[0] ? &segments[1] : &segments[0];
     ++segment_number;
@@ -687,12 +692,12 @@ static void consume_block(uint32_t block) {
             uint64_t next_marker = (uint64_t)markers[marker_tail % EDGE_QUEUE].sample;
             if (next_marker < end) end = next_marker;
         }
-        if (current && index >= current->end) {
+        if (current && !waiting_for_final_anchor && index >= current->end) {
             rotate_segment();
             if (failure) return;
         }
         if (current && index < current->first && end > current->first) end = current->first;
-        if (current && index >= current->first) {
+        if (current && !waiting_for_final_anchor && index >= current->first) {
             if (end > current->end) end = current->end;
             uint64_t space = index + WRITE_SAMPLES - staging_count;
             if (end > space) end = space;
@@ -728,8 +733,8 @@ int main(void) {
 
     uint32_t started_wait, now;
     AudioMoth_getTime(&started_wait, NULL);
-    uint32_t last_audio_head = 0, last_progress_wrap = 0;
-    while (!failure && !done && !faults) {
+    uint32_t last_audio_head = 0, last_progress_wrap = 0, losses_seen = 0;
+    while (!failure && !faults) {
         if (DMA->IF & DMA_IF_ERR) {
             capture_fault(FAULT_DMA);
             break;
@@ -744,6 +749,7 @@ int main(void) {
            publishes their samples or UART associates a byte with the edge. */
         __disable_irq();
         uint32_t audio_ready = audio_head, edge_ready = edge_head, uart_ready = uart_head;
+        uint32_t losses = uart_loss;
         if (audio_ready > verified_blocks) audio_ready = verified_blocks;
         uint32_t progress_wrap = wraps;
         __DMB();
@@ -756,15 +762,28 @@ int main(void) {
             set_failure("ADC cadence or DMA stopped producing verified blocks");
             break;
         }
+        /* Discard the whole snapshot on loss. A prefix still in the ring
+           must not be joined to bytes received after the dropped byte. */
+        if (losses != losses_seen) {
+            losses_seen = losses;
+            uart_tail = uart_ready;
+            sentence_length = 0;
+            gps_time.consecutive = 0;
+        }
         handle_edges(edge_ready, uart_ready);
         handle_uart(uart_ready, UINT32_MAX);
         if (failure || faults) break;
         uint64_t consumed = (uint64_t)audio_tail * DMA_SAMPLES;
-        if (closing && (has_end_anchor(closing) || consumed >= closing->end + 2 * SAMPLE_RATE)) {
+        if (closing && segment_ready_to_close(closing->end, consumed, segment_last_anchor(closing))) {
             if (!close_segment(closing, true)) set_failure("Could not finalize WAV");
             closing = NULL;
-            done = waiting_for_final_anchor;
-            if (done || failure) break;
+            if (failure) break;
+        }
+        if (waiting_for_final_anchor && !closing &&
+            segment_ready_to_close(current->end, consumed, segment_last_anchor(current))) {
+            if (!close_segment(current, true)) set_failure("Could not finalize last WAV");
+            current = NULL;
+            break;
         }
         if (audio_tail != audio_ready) {
             consume_block(audio_tail);
@@ -794,7 +813,10 @@ int main(void) {
         if (current && !close_segment(current, false)) data_ok = false;
         if (closing && !close_segment(closing, false)) data_ok = false;
         if (!data_ok) set_failure("Could not save final WAV data");
-        status_file(failure ? failure : "Recording complete");
+        if (samples_bracketed != samples_written) {
+            set_failure("Audio saved with gaps in GPS timing");
+        }
+        if (!status_file(failure ? failure : "Recording complete")) set_failure("Cannot save STATUS.TXT");
         AudioMoth_disableFileSystem();
     }
 

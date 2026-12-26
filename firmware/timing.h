@@ -47,6 +47,11 @@ typedef struct {
     unsigned consecutive;
 } gps_time_t;
 
+typedef struct {
+    int64_t ticks;
+    uint32_t utc;
+} pulse_clock_t;
+
 bool parse_settings(char *contents, settings_t *settings, const char **error);
 bool parse_rmc_utc(const char *sentence, uint32_t *utc);
 bool utc_seconds(unsigned year, unsigned month, unsigned day, unsigned hour,
@@ -61,7 +66,11 @@ static inline bool dma_ring_can_advance(uint32_t queued, uint32_t slots) {
 }
 
 int64_t sample_at_or_after(int64_t ticks);
+bool segment_ready_to_close(uint64_t end, uint64_t consumed, const anchor_t *last);
+uint32_t bracketed_samples(const anchor_t *anchors, uint32_t count,
+                           uint64_t first, uint32_t written);
 bool gps_label(gps_time_t *time, uint32_t sequence, int64_t ticks, uint32_t utc);
+uint32_t advance_pulse_clock(pulse_clock_t *clock, int64_t ticks);
 uint32_t gps_predict(const gps_time_t *time, uint32_t sequence, int64_t ticks);
 int16_t microphone_word(int16_t adc, bool invert, bool pps_high);
 void pack_microphones(int16_t *pcm, const int16_t *adc, size_t count, bool invert, bool pps_high);

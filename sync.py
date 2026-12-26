@@ -7,6 +7,7 @@ import bisect
 import errno
 import itertools
 import json
+import math
 import os
 import shutil
 import struct
@@ -513,6 +514,45 @@ def simulate(destination: Path, seconds: int = 4) -> list[Path]:
     return paths
 
 
+def delay_us(
+    x: np.ndarray, y: np.ndarray, fft_size: int, oversampling: int
+) -> float | None:
+    """Return a delay only for a strong, unambiguous correlation peak."""
+    scale = np.linalg.norm(x) * np.linalg.norm(y)
+    if not scale:
+        return None
+    # 100 us is 1228.8 steps at 32x. A competing peak just inside the
+    # limit can round to bin 1229, which must participate in the search.
+    max_lag = math.ceil(100e-6 * RATE * oversampling)
+    correlation = np.fft.irfft(y * x.conj(), fft_size * oversampling)
+    # Keep one neighbor outside each limit to test for peaks at both limits.
+    padded = np.concatenate((correlation[-max_lag - 1 :], correlation[: max_lag + 2]))
+    nearby = padded[1:-1]
+    peak = int(np.argmax(nearby))
+    coefficient = nearby[peak] * fft_size * oversampling / (2 * scale)
+    if peak in (0, 2 * max_lag) or coefficient < 0.6:
+        return None
+    # A pure tone can have near-perfect correlation at many different lags.
+    # Compare local maxima, not adjacent samples of the oversampled peak.
+    maxima = (nearby > padded[:-2]) & (nearby >= padded[2:])
+    if np.count_nonzero(maxima & (nearby >= 0.95 * nearby[peak])) != 1:
+        return None
+    return (peak - max_lag) * 1e6 / (RATE * oversampling)
+
+
+def validate_bench_wav(path: Path, frames: int) -> None:
+    """Validate every file on the UTC grid, even outside sampled windows."""
+    with wave.open(str(path), "rb") as wav:
+        if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (RATE, 1, 2):
+            raise ValueError(f"{path}: expected mono 384 kHz PCM16")
+        if wav.getnframes() != frames:
+            raise ValueError(f"{path}: length disagrees with UTC grid report")
+        # An interrupted copy can retain the original length in its header.
+        wav.setpos(frames - 1)
+        if len(wav.readframes(1)) != 2:
+            raise ValueError(f"{path}: truncated bench WAV")
+
+
 def measure(
     report: list[dict], directory: Path, windows: int, low: int, high: int
 ) -> list[dict]:
@@ -526,6 +566,7 @@ def measure(
     size = 4096
     tables = []
     boundaries = set()
+    seen_files = set()
     for entry in report:
         if entry["rate_hz"] != RATE:
             raise ValueError("bench input must use the 384 kHz UTC grid")
@@ -536,7 +577,18 @@ def measure(
             name = Path(item["file"])
             if name.name != str(name):
                 raise ValueError("bench report must use local WAV filenames")
-            table.append((start, stop, directory / name))
+            path = directory / name
+            info = path.stat()
+            identity = (info.st_dev, info.st_ino) if info.st_ino else path.resolve()
+            if identity in seen_files:
+                raise ValueError(f"{path}: repeated WAV in bench report")
+            seen_files.add(identity)
+            if not 0 <= item["offset_samples"] < RATE or stop <= start:
+                raise ValueError(f"{path}: invalid UTC grid range")
+            if table and start < table[-1][1]:
+                raise ValueError(f"{path}: overlapping or unordered UTC grid ranges")
+            validate_bench_wav(path, stop - start)
+            table.append((start, stop, path))
             boundaries.update((start, stop))
         tables.append(table)
 
@@ -563,7 +615,6 @@ def measure(
     oversampling = 32
     frequencies = np.fft.rfftfreq(fft_size, 1 / RATE)
     band = (frequencies >= low) & (frequencies <= high)
-    max_lag = int(100e-6 * RATE * oversampling)
     taper = np.hanning(size)
     results: dict[tuple[int, int], list[float]] = {
         pair: [] for pair in itertools.combinations(range(4), 2)
@@ -578,33 +629,25 @@ def measure(
             transforms = []
             for first, _, path in files:
                 with wave.open(str(path), "rb") as wav:
-                    if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (
-                        RATE,
-                        1,
-                        2,
-                    ):
-                        raise ValueError(f"{path}: expected mono 384 kHz PCM16")
                     wav.setpos(sample - first)
                     data = np.frombuffer(wav.readframes(size), dtype="<i2")
                 if len(data) != size:
                     raise ValueError(f"{path}: incomplete bench window")
-                transforms.append(np.fft.rfft(data * taper, fft_size) * band)
+                spectrum = np.fft.rfft((data - data.mean()) * taper, fft_size)
+                selected_band = spectrum * band
+                # Normalizing an almost empty band can amplify the quantization
+                # harmonics of an out-of-band tone into a perfect correlation.
+                if np.linalg.norm(selected_band) < 0.01 * np.linalg.norm(spectrum):
+                    selected_band.fill(0)
+                transforms.append(selected_band)
             for (left, right), values in results.items():
-                x, y = transforms[left], transforms[right]
-                scale = np.linalg.norm(x) * np.linalg.norm(y)
-                if not scale:
-                    dropped[left, right] += 1
-                    continue
-                correlation = np.fft.irfft(y * x.conj(), fft_size * oversampling)
-                nearby = np.concatenate(
-                    (correlation[-max_lag:], correlation[: max_lag + 1])
+                delay = delay_us(
+                    transforms[left], transforms[right], fft_size, oversampling
                 )
-                peak = int(np.argmax(nearby))
-                coefficient = nearby[peak] * fft_size * oversampling / (2 * scale)
-                if peak in (0, 2 * max_lag) or coefficient < 0.6:
+                if delay is None:
                     dropped[left, right] += 1
-                    continue
-                values.append((peak - max_lag) * 1e6 / (RATE * oversampling))
+                else:
+                    values.append(delay)
         skipped += available
 
     return [
@@ -686,7 +729,15 @@ def main() -> None:
             )
         else:
             result = [str(path) for path in simulate(args.output, args.seconds)]
-    except (OSError, ValueError, struct.error) as error:
+    except (
+        OSError,
+        ValueError,
+        struct.error,
+        wave.Error,
+        EOFError,
+        KeyError,
+        TypeError,
+    ) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(result, indent=2))
 

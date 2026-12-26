@@ -142,16 +142,64 @@ int64_t sample_at_or_after(int64_t ticks) {
     return ticks / SAMPLE_TICKS + (ticks % SAMPLE_TICKS > 0);
 }
 
+static bool elapsed_valid(int64_t elapsed, uint32_t seconds) {
+    int64_t expected = (int64_t)seconds * CLOCK_HZ;
+    return elapsed >= expected - expected / 1000 && elapsed <= expected + expected / 1000;
+}
+
+/* Predict the UTC of each pulse independently of UART. Only an RMC can
+   confirm this prediction. Never integrate clock error over a UART outage. */
+uint32_t advance_pulse_clock(pulse_clock_t *clock, int64_t ticks) {
+    if (!clock->utc || ticks <= clock->ticks) return 0;
+    int64_t elapsed = ticks - clock->ticks;
+    uint32_t seconds = (elapsed + CLOCK_HZ / 2) / CLOCK_HZ;
+    /* Ignore off-grid glitches, keeping the previous good reference. */
+    if (!seconds || !elapsed_valid(elapsed, seconds)) return 0;
+    if (elapsed_valid(elapsed, seconds - 1) || elapsed_valid(elapsed, seconds + 1)) {
+        /* More than one possible second count. Keep the remaining PCM raw. */
+        clock->utc = 0;
+        return 0;
+    }
+    clock->ticks = ticks;
+    clock->utc += seconds;
+    return clock->utc;
+}
+
 static bool consecutive_pulses(uint32_t first_sequence, int64_t first_ticks,
                                uint32_t sequence, int64_t ticks) {
-    int64_t elapsed = ticks - first_ticks;
-    return sequence - first_sequence == 1 &&
-           elapsed >= CLOCK_HZ - CLOCK_HZ / 1000 &&
-           elapsed <= CLOCK_HZ + CLOCK_HZ / 1000;
+    return sequence - first_sequence == 1 && elapsed_valid(ticks - first_ticks, 1);
+}
+
+bool segment_ready_to_close(uint64_t end, uint64_t consumed, const anchor_t *last) {
+    return consumed >= end + 2 * SAMPLE_RATE ||
+           (last && last->ticks >= (int64_t)(end * SAMPLE_TICKS));
+}
+
+/* Count only PCM in the file, excluding the extra anchors on either side
+   of a rollover. Use the same one-second rule as sync.py good_intervals. */
+uint32_t bracketed_samples(const anchor_t *anchors, uint32_t count,
+                           uint64_t first, uint32_t written) {
+    int64_t end = (int64_t)first + written;
+    uint32_t covered = 0;
+    for (uint32_t i = 1; i < count; ++i) {
+        const anchor_t *a = &anchors[i - 1], *b = &anchors[i];
+        if (a->flags != ANCHOR_VALID || b->flags != ANCHOR_VALID ||
+            a->utc + 1 != b->utc ||
+            !consecutive_pulses(a->sequence, a->ticks, b->sequence, b->ticks)) continue;
+        int64_t left = sample_at_or_after(a->ticks);
+        int64_t right = sample_at_or_after(b->ticks);
+        if (left < (int64_t)first) left = (int64_t)first;
+        if (right > end) right = end;
+        if (right > left) covered += (uint32_t)(right - left);
+    }
+    return covered;
 }
 
 bool gps_label(gps_time_t *time, uint32_t sequence, int64_t ticks, uint32_t utc) {
-    if (time->consecutive && sequence <= time->sequence) return false;
+    /* If PPS stops while RMC continues, later sentences still carry the
+       previous edge number. Never relabel that edge or predict from it. */
+    if (sequence == time->sequence && utc != time->utc) time->consecutive = 0;
+    if (sequence <= time->sequence) return false;
     bool continuous = time->consecutive && time->utc + 1 == utc &&
                       consecutive_pulses(time->sequence, time->ticks, sequence, ticks);
     unsigned count = continuous ? 2 : 1;

@@ -124,10 +124,8 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(len(report[0]["files"]), 2)
         self.assertEqual(report[0]["aligned_seconds"], 2)
 
-    def test_bench_measures_nonzero_delays_for_all_six_pairs(self) -> None:
-        source = np.random.default_rng(42).integers(-8000, 8000, RATE, dtype=np.int16)
+    def bench_report(self, source: np.ndarray, shifts: list[int]) -> list[dict]:
         report = []
-        shifts = [0, 2, -3, 5]
         for device, delay in enumerate(shifts):
             name = f"device-{device}.WAV"
             with wave.open(str(self.root / name), "wb") as writer:
@@ -147,6 +145,48 @@ class OfflineTests(unittest.TestCase):
                     ],
                 }
             )
+        return report
+
+    def test_bench_rejects_constant_and_periodic_signals(self) -> None:
+        time = np.arange(4096) / RATE
+        for source in (
+            np.full(4096, 1200),
+            5000 * np.sin(2 * np.pi * 48_000 * time),
+            np.rint(30000 * np.sin(2 * np.pi * 1000 * time)),
+        ):
+            report = self.bench_report(source, [0, 2, -3, 5])
+            for pair in measure(report, self.root, 1, 20_000, 160_000):
+                self.assertEqual(pair["windows"], 0)
+                self.assertEqual(pair["rejected_windows"], 1)
+                self.assertIsNone(pair["median_delay_us"])
+
+    def test_bench_rejects_competing_peaks_at_lag_limits(self) -> None:
+        time = np.arange(4096) / RATE
+        # Near 100 us the secondary peaks can round to bin 1228 or 1229.
+        for fundamental in (10007, 10001, 10000):
+            with self.subTest(fundamental=fundamental):
+                phase = 2 * np.pi * fundamental * time
+                source = 5000 * (np.sin(3 * phase) + np.sin(4 * phase))
+                report = self.bench_report(source, [0] * 4)
+                for pair in measure(report, self.root, 1, 20_000, 160_000):
+                    self.assertEqual(pair["windows"], 0)
+                    self.assertEqual(pair["rejected_windows"], 1)
+
+    def test_bench_checks_inputs_against_report(self) -> None:
+        report = self.bench_report(np.zeros(8192), [0] * 4)
+        item = report[1]["files"][0]
+        item["samples"] -= 1
+        with self.assertRaisesRegex(ValueError, "length disagrees"):
+            measure(report, self.root, 1, 20_000, 160_000)
+        item["samples"] += 1
+        item["file"] = report[0]["files"][0]["file"]
+        with self.assertRaisesRegex(ValueError, "repeated WAV"):
+            measure(report, self.root, 1, 20_000, 160_000)
+
+    def test_bench_measures_nonzero_delays_for_all_six_pairs(self) -> None:
+        source = np.random.default_rng(42).integers(-8000, 8000, RATE, dtype=np.int16)
+        shifts = [0, 2, -3, 5]
+        report = self.bench_report(source, shifts)
         result = measure(report, self.root, 3, 20_000, 160_000)
         self.assertEqual(len(result), 6)
         for pair in result:
@@ -155,6 +195,46 @@ class OfflineTests(unittest.TestCase):
             self.assertAlmostEqual(
                 pair["median_delay_us"], delay * 1e6 / RATE, delta=0.1
             )
+
+    def test_bench_rejects_two_names_for_the_same_recording(self) -> None:
+        report = self.bench_report(np.zeros(4096), [0] * 4)
+        original = self.root / report[0]["files"][0]["file"]
+        alias = self.root / "alias.WAV"
+        if not original.stat().st_ino:
+            self.skipTest("filesystem does not expose file identity")
+        try:
+            alias.hardlink_to(original)
+        except OSError as error:
+            self.skipTest(f"hard links unavailable: {error}")
+        report[1]["files"][0]["file"] = alias.name
+        with self.assertRaisesRegex(ValueError, "repeated WAV"):
+            measure(report, self.root, 1, 20_000, 160_000)
+
+    def test_bench_rejects_truncation_after_selected_window(self) -> None:
+        source = np.random.default_rng(42).integers(
+            -8000, 8000, 3 * 4096, dtype=np.int16
+        )
+        report = self.bench_report(source, [0] * 4)
+        path = self.root / report[0]["files"][0]["file"]
+        # One window selects the middle third. Keep that window and the
+        # original header, but remove the last third of the PCM.
+        path.write_bytes(path.read_bytes()[:-8192])
+        with self.assertRaisesRegex(ValueError, "truncated bench WAV"):
+            measure(report, self.root, 1, 20_000, 160_000)
+
+    def test_bench_checks_files_without_selected_windows(self) -> None:
+        report = self.bench_report(np.zeros(4096), [0] * 4)
+        for entry in report:
+            item = entry["files"][0]
+            path = self.root / item["file"]
+            second = self.root / f"part2-{path.name}"
+            second.write_bytes(path.read_bytes())
+            entry["files"].append(dict(item, file=second.name, offset_samples=4096))
+        # A single measurement window will use the second part on all devices.
+        first = self.root / report[0]["files"][0]["file"]
+        first.write_bytes(first.read_bytes()[:-2])
+        with self.assertRaisesRegex(ValueError, "truncated bench WAV"):
+            measure(report, self.root, 1, 20_000, 160_000)
 
     def test_bad_marker_and_truncation_are_rejected(self) -> None:
         path = self.root / "bad.WAV"
