@@ -64,7 +64,9 @@ int64_t sample_at_or_after(int64_t ticks);
 uint32_t bracketed_samples(const anchor_t *anchors, uint32_t count,
                            uint64_t first, uint32_t written);
 bool gps_label(gps_time_t *time, uint32_t sequence, int64_t ticks, uint32_t utc);
-bool gps_elapsed_valid(const anchor_t *previous, int64_t ticks, uint32_t utc);
+bool consecutive_pulses(uint32_t first_sequence, int64_t first_ticks,
+                        uint32_t sequence, int64_t ticks);
+bool gps_elapsed_valid(const anchor_t *previous, const anchor_t *next, uint32_t continuous_since);
 uint32_t gps_predict(const gps_time_t *time, uint32_t sequence, int64_t ticks);
 int16_t microphone_word(int16_t adc, bool invert, bool pps_high);
 void pack_microphones(int16_t *pcm, const int16_t *adc, size_t count, bool invert, bool pps_high);

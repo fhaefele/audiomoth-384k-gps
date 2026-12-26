@@ -170,12 +170,28 @@ int main(int argc, char **argv) {
     assert(!gps_label(&clock, 14, 6 * CLOCK_HZ + 370, 1800000006));
     assert(gps_label(&clock, 15, 7 * CLOCK_HZ + 380, 1800000007));
     anchor_t previous = {4 * CLOCK_HZ + 360, 1800000004, ANCHOR_VALID, 13};
-    assert(gps_elapsed_valid(&previous, clock.ticks, clock.utc));
-    assert(!gps_elapsed_valid(&previous, clock.ticks, clock.utc + 1));
-    assert(!gps_elapsed_valid(&previous, clock.ticks, clock.utc - 1));
-    assert(!gps_elapsed_valid(&previous, clock.ticks, clock.utc - 86400));
-    assert(gps_elapsed_valid(&previous, previous.ticks + INT64_C(28800) * CLOCK_HZ,
-                             previous.utc + 28800));
+    anchor_t next = {clock.ticks, clock.utc, ANCHOR_VALID, clock.sequence};
+    assert(!consecutive_pulses(previous.sequence, previous.ticks, 14, 6 * CLOCK_HZ + 370));
+    assert(gps_elapsed_valid(&previous, &next, 14));
+    next.utc = clock.utc + 1;
+    assert(!gps_elapsed_valid(&previous, &next, 14));
+    next.utc = clock.utc - 1;
+    assert(!gps_elapsed_valid(&previous, &next, 14));
+    next.utc = clock.utc - 86400;
+    assert(!gps_elapsed_valid(&previous, &next, 14));
+    /* A one-second UTC slip eventually fits the clock tolerance. A long
+       UART outage is safe only when uninterrupted PPS resolves the ambiguity. */
+    const uint32_t gaps[] = {1200, 28800};
+    for (unsigned i = 0; i < sizeof(gaps) / sizeof(gaps[0]); ++i) {
+        uint32_t seconds = gaps[i];
+        next.ticks = previous.ticks + (int64_t)seconds * CLOCK_HZ;
+        next.sequence = previous.sequence + seconds;
+        for (int slip = -1; slip <= 1; ++slip) {
+            next.utc = previous.utc + seconds + slip;
+            assert(gps_elapsed_valid(&previous, &next, 13) == (slip == 0));
+            assert(!gps_elapsed_valid(&previous, &next, 14));
+        }
+    }
 
     assert(microphone_word(1024, false, true) == 16385);
     assert(microphone_word(-2048, false, false) == -32768);

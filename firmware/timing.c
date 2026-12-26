@@ -147,12 +147,23 @@ static bool elapsed_valid(int64_t elapsed, uint32_t seconds) {
     return elapsed >= expected - expected / 1000 && elapsed <= expected + expected / 1000;
 }
 
-bool gps_elapsed_valid(const anchor_t *previous, int64_t ticks, uint32_t utc) {
-    return utc > previous->utc && elapsed_valid(ticks - previous->ticks, utc - previous->utc);
+bool gps_elapsed_valid(const anchor_t *previous, const anchor_t *next, uint32_t continuous_since) {
+    if (next->utc <= previous->utc || next->sequence <= previous->sequence) return false;
+    uint32_t seconds = next->utc - previous->utc;
+    int64_t elapsed = next->ticks - previous->ticks;
+    if (!elapsed_valid(elapsed, seconds)) return false;
+
+    /* With uninterrupted PPS we can count exact seconds even if UART was
+       lost for hours. After a PPS gap, accept only a unique whole-second
+       solution within the clock tolerance. Never guess between UTC labels. */
+    if (previous->sequence >= continuous_since) {
+        return seconds == next->sequence - previous->sequence;
+    }
+    return !elapsed_valid(elapsed, seconds - 1) && !elapsed_valid(elapsed, seconds + 1);
 }
 
-static bool consecutive_pulses(uint32_t first_sequence, int64_t first_ticks,
-                               uint32_t sequence, int64_t ticks) {
+bool consecutive_pulses(uint32_t first_sequence, int64_t first_ticks,
+                        uint32_t sequence, int64_t ticks) {
     return sequence - first_sequence == 1 && elapsed_valid(ticks - first_ticks, 1);
 }
 

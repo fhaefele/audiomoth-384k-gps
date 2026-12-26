@@ -97,6 +97,7 @@ static uint32_t predicted_start_utc;
 static segment_t segments[2];
 static segment_t *current, *closing;
 static gps_time_t gps_time;
+static uint32_t continuous_since;
 static size_t sentence_length;
 static settings_t settings;
 static uint8_t firmware_version[AM_FIRMWARE_VERSION_LENGTH] = {0, 1, 0};
@@ -579,6 +580,11 @@ static void handle_edges(uint32_t ready, uint32_t uart_ready) {
         /* Apply any RMC received before this edge before predicting its time. */
         handle_uart(uart_ready, edge.sequence);
         if (failure) return;
+        edge_t previous = recent_pulses[(edge.sequence - 1) % RECENT_PULSES];
+        if (!previous.high || !consecutive_pulses(previous.sequence, previous.ticks,
+                                                  edge.sequence, edge.ticks)) {
+            continuous_since = edge.sequence;
+        }
         recent_pulses[edge.sequence % RECENT_PULSES] = edge;
         uint32_t utc = gps_predict(&gps_time, edge.sequence, edge.ticks);
         if (!started && utc) {
@@ -600,8 +606,8 @@ static void accept_rmc(uint32_t utc, uint32_t sequence) {
     if (!gps_label(&gps_time, sequence, edge.ticks, utc)) return;
     /* Two internally consistent RMCs after a dropout can still be a second
        (or a day) off. Keep the PCM, but never move an active UTC timeline. */
-    if (started && !gps_elapsed_valid(&last_anchor, edge.ticks, utc)) return;
     anchor_t anchor = {edge.ticks, utc, ANCHOR_VALID, sequence};
+    if (started && !gps_elapsed_valid(&last_anchor, &anchor, continuous_since)) return;
     last_anchor = anchor;
     last_anchor_available = true;
     ++references;
