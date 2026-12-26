@@ -64,6 +64,29 @@ static void check_timing_coverage(void) {
     assert(bracketed_samples(points, 4, first, cut) == SAMPLE_RATE);
 }
 
+static void check_pulse_clock(void) {
+    const int64_t start = INT64_C(10000000000) * SAMPLE_TICKS;
+    const uint32_t utc = 1800000000;
+    pulse_clock_t clock = {start, utc};
+    /* Observe eight hours of PPS without UART. Lose one pulse after 20
+       minutes, then reacquire after a short second outage and a glitch. */
+    for (uint32_t i = 1; i <= 28800; ++i) {
+        if (i == 1201 || (i >= 3600 && i < 3605)) continue;
+        int64_t ticks = start + (int64_t)i * (CLOCK_HZ + CLOCK_HZ / 2000);
+        if (i == 3605) assert(!advance_pulse_clock(&clock, ticks - CLOCK_HZ / 4));
+        assert(advance_pulse_clock(&clock, ticks) == utc + i);
+    }
+    const uint32_t gaps[] = {1200, 28800};
+    for (unsigned i = 0; i < sizeof(gaps) / sizeof(gaps[0]); ++i) {
+        /* After this much missing PPS even a one-second slip can fit.
+           No later pulse can resolve the ambiguous label. */
+        clock = (pulse_clock_t){start, utc};
+        int64_t ticks = start + (int64_t)gaps[i] * CLOCK_HZ;
+        assert(!advance_pulse_clock(&clock, ticks));
+        assert(!advance_pulse_clock(&clock, ticks + CLOCK_HZ));
+    }
+}
+
 static void check_dma_ring(void) {
     enum { SLOTS = 8 };
     /* Start before a physical ring wrap and let the writer stall. */
@@ -112,6 +135,7 @@ int main(int argc, char **argv) {
     check_adc_cadence(last_block - 511);
     check_dma_ring();
     check_timing_coverage();
+    check_pulse_clock();
     uint32_t utc;
     assert(utc_seconds(2027, 1, 15, 20, 0, 0, &utc) && utc == 1800043200);
     assert(utc_seconds(2024, 2, 29, 23, 59, 59, &utc));
@@ -169,30 +193,6 @@ int main(int argc, char **argv) {
     assert(!gps_predict(&clock, 14, 5 * CLOCK_HZ + 365));
     assert(!gps_label(&clock, 14, 6 * CLOCK_HZ + 370, 1800000006));
     assert(gps_label(&clock, 15, 7 * CLOCK_HZ + 380, 1800000007));
-    anchor_t previous = {4 * CLOCK_HZ + 360, 1800000004, ANCHOR_VALID, 13};
-    anchor_t next = {clock.ticks, clock.utc, ANCHOR_VALID, clock.sequence};
-    assert(!consecutive_pulses(previous.sequence, previous.ticks, 14, 6 * CLOCK_HZ + 370));
-    assert(gps_elapsed_valid(&previous, &next, 14));
-    next.utc = clock.utc + 1;
-    assert(!gps_elapsed_valid(&previous, &next, 14));
-    next.utc = clock.utc - 1;
-    assert(!gps_elapsed_valid(&previous, &next, 14));
-    next.utc = clock.utc - 86400;
-    assert(!gps_elapsed_valid(&previous, &next, 14));
-    /* A one-second UTC slip eventually fits the clock tolerance. A long
-       UART outage is safe only when uninterrupted PPS resolves the ambiguity. */
-    const uint32_t gaps[] = {1200, 28800};
-    for (unsigned i = 0; i < sizeof(gaps) / sizeof(gaps[0]); ++i) {
-        uint32_t seconds = gaps[i];
-        next.ticks = previous.ticks + (int64_t)seconds * CLOCK_HZ;
-        next.sequence = previous.sequence + seconds;
-        for (int slip = -1; slip <= 1; ++slip) {
-            next.utc = previous.utc + seconds + slip;
-            assert(gps_elapsed_valid(&previous, &next, 13) == (slip == 0));
-            assert(!gps_elapsed_valid(&previous, &next, 14));
-        }
-    }
-
     assert(microphone_word(1024, false, true) == 16385);
     assert(microphone_word(-2048, false, false) == -32768);
     assert(microphone_word(-2048, true, true) == 32753);

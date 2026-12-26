@@ -44,6 +44,12 @@ typedef struct {
 } edge_t;
 
 typedef struct {
+    int64_t ticks;
+    uint32_t sequence;
+    uint32_t expected_utc;
+} pulse_t;
+
+typedef struct {
     uint32_t sequence;
     uint8_t byte;
 } uart_byte_t;
@@ -72,7 +78,8 @@ static anchor_t *const anchor_buffers = (anchor_t *)(AM_EXTERNAL_SRAM_START_ADDR
 typedef char anchor_buffers_fit[2 * MAX_ANCHORS * sizeof(anchor_t) <= 16 * 1024 ? 1 : -1];
 
 static int16_t dma_discard[DMA_SAMPLES];
-static edge_t edges[EDGE_QUEUE], recent_pulses[RECENT_PULSES];
+static edge_t edges[EDGE_QUEUE];
+static pulse_t recent_pulses[RECENT_PULSES];
 static uart_byte_t uart_bytes[UART_QUEUE];
 static marker_t markers[EDGE_QUEUE];
 static volatile uint32_t audio_head, audio_tail, edge_head, edge_tail, uart_head, uart_tail;
@@ -92,12 +99,10 @@ static bool capture_active;
 static const char *failure;
 static anchor_t last_anchor;
 static bool last_anchor_available;
-static uint32_t predicted_start_sequence;
-static uint32_t predicted_start_utc;
+static pulse_clock_t pulse_clock;
 static segment_t segments[2];
 static segment_t *current, *closing;
 static gps_time_t gps_time;
-static uint32_t continuous_since;
 static size_t sentence_length;
 static settings_t settings;
 static uint8_t firmware_version[AM_FIRMWARE_VERSION_LENGTH] = {0, 1, 0};
@@ -551,8 +556,7 @@ static void begin_recording(edge_t edge, uint32_t utc) {
     start_utc = utc;
     session_id = (uint64_t)utc << 32;
     wanted_end = (uint64_t)first + (uint64_t)settings.duration_seconds * SAMPLE_RATE;
-    predicted_start_sequence = edge.sequence;
-    predicted_start_utc = utc;
+    pulse_clock = (pulse_clock_t){edge.ticks, utc};
     current = &segments[0];
     if (!open_segment(current, (uint64_t)first, true)) {
         set_failure("Cannot create first WAV segment");
@@ -580,13 +584,9 @@ static void handle_edges(uint32_t ready, uint32_t uart_ready) {
         /* Apply any RMC received before this edge before predicting its time. */
         handle_uart(uart_ready, edge.sequence);
         if (failure) return;
-        edge_t previous = recent_pulses[(edge.sequence - 1) % RECENT_PULSES];
-        if (!previous.high || !consecutive_pulses(previous.sequence, previous.ticks,
-                                                  edge.sequence, edge.ticks)) {
-            continuous_since = edge.sequence;
-        }
-        recent_pulses[edge.sequence % RECENT_PULSES] = edge;
-        uint32_t utc = gps_predict(&gps_time, edge.sequence, edge.ticks);
+        uint32_t utc = started ? advance_pulse_clock(&pulse_clock, edge.ticks) :
+                                 gps_predict(&gps_time, edge.sequence, edge.ticks);
+        recent_pulses[edge.sequence % RECENT_PULSES] = (pulse_t){edge.ticks, edge.sequence, utc};
         if (!started && utc) {
             if (!settings.start_utc || settings.start_utc == utc) begin_recording(edge, utc);
             else if (settings.start_utc < utc) set_failure("Scheduled UTC start has already passed");
@@ -596,18 +596,15 @@ static void handle_edges(uint32_t ready, uint32_t uart_ready) {
 
 static void accept_rmc(uint32_t utc, uint32_t sequence) {
     if (!sequence) return;
-    edge_t edge = recent_pulses[sequence % RECENT_PULSES];
-    if (!edge.high || edge.sequence != sequence) return;
-    if (sequence == predicted_start_sequence && utc != predicted_start_utc) {
-        /* Missing PPS can leave a later RMC tagged with the start edge. */
+    pulse_t pulse = recent_pulses[sequence % RECENT_PULSES];
+    if (pulse.sequence != sequence || sequence < gps_time.sequence) return;
+    if (started && utc != pulse.expected_utc) {
+        /* A later RMC may still carry the previous edge number after PPS loss. */
         gps_time.consecutive = 0;
         return;
     }
-    if (!gps_label(&gps_time, sequence, edge.ticks, utc)) return;
-    /* Two internally consistent RMCs after a dropout can still be a second
-       (or a day) off. Keep the PCM, but never move an active UTC timeline. */
-    anchor_t anchor = {edge.ticks, utc, ANCHOR_VALID, sequence};
-    if (started && !gps_elapsed_valid(&last_anchor, &anchor, continuous_since)) return;
+    if (!gps_label(&gps_time, sequence, pulse.ticks, utc)) return;
+    anchor_t anchor = {pulse.ticks, utc, ANCHOR_VALID, sequence};
     last_anchor = anchor;
     last_anchor_available = true;
     ++references;

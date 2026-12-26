@@ -147,23 +147,26 @@ static bool elapsed_valid(int64_t elapsed, uint32_t seconds) {
     return elapsed >= expected - expected / 1000 && elapsed <= expected + expected / 1000;
 }
 
-bool gps_elapsed_valid(const anchor_t *previous, const anchor_t *next, uint32_t continuous_since) {
-    if (next->utc <= previous->utc || next->sequence <= previous->sequence) return false;
-    uint32_t seconds = next->utc - previous->utc;
-    int64_t elapsed = next->ticks - previous->ticks;
-    if (!elapsed_valid(elapsed, seconds)) return false;
-
-    /* With uninterrupted PPS we can count exact seconds even if UART was
-       lost for hours. After a PPS gap, accept only a unique whole-second
-       solution within the clock tolerance. Never guess between UTC labels. */
-    if (previous->sequence >= continuous_since) {
-        return seconds == next->sequence - previous->sequence;
+/* Predict the UTC of each pulse independently of UART. Only an RMC can
+   confirm this prediction. Never integrate clock error over a UART outage. */
+uint32_t advance_pulse_clock(pulse_clock_t *clock, int64_t ticks) {
+    if (!clock->utc || ticks <= clock->ticks) return 0;
+    int64_t elapsed = ticks - clock->ticks;
+    uint32_t seconds = (elapsed + CLOCK_HZ / 2) / CLOCK_HZ;
+    /* Ignore off-grid glitches, keeping the previous good reference. */
+    if (!seconds || !elapsed_valid(elapsed, seconds)) return 0;
+    if (elapsed_valid(elapsed, seconds - 1) || elapsed_valid(elapsed, seconds + 1)) {
+        /* More than one possible second count. Keep the remaining PCM raw. */
+        clock->utc = 0;
+        return 0;
     }
-    return !elapsed_valid(elapsed, seconds - 1) && !elapsed_valid(elapsed, seconds + 1);
+    clock->ticks = ticks;
+    clock->utc += seconds;
+    return clock->utc;
 }
 
-bool consecutive_pulses(uint32_t first_sequence, int64_t first_ticks,
-                        uint32_t sequence, int64_t ticks) {
+static bool consecutive_pulses(uint32_t first_sequence, int64_t first_ticks,
+                               uint32_t sequence, int64_t ticks) {
     return sequence - first_sequence == 1 && elapsed_valid(ticks - first_ticks, 1);
 }
 
