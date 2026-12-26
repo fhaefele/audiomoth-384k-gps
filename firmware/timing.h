@@ -53,6 +53,12 @@ bool utc_seconds(unsigned year, unsigned month, unsigned day, unsigned hour,
 uint64_t extend_capture(uint64_t current_ticks, uint16_t captured);
 int64_t adc_block_phase(uint64_t timer_ticks, uint32_t completed_blocks);
 bool adc_block_phase_valid(int64_t phase);
+
+static inline bool dma_ring_can_advance(uint32_t queued, uint32_t slots) {
+    /* The other half is armed and the completed half needs a new destination. */
+    return slots > 2 && queued < slots - 2;
+}
+
 int64_t sample_at_or_after(int64_t ticks);
 bool gps_label(gps_time_t *time, uint32_t sequence, int64_t ticks, uint32_t utc);
 uint32_t gps_predict(const gps_time_t *time, uint32_t sequence, int64_t ticks);

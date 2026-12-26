@@ -40,6 +40,23 @@ static void check_adc_cadence(void) {
     }
 }
 
+static void check_dma_ring(void) {
+    enum { SLOTS = 8 };
+    /* Start before a physical ring wrap and let the writer stall. */
+    uint32_t head = SLOTS - 1, tail = head;
+    while (dma_ring_can_advance(head - tail, SLOTS)) {
+        uint32_t next = (head + 2) % SLOTS;
+        for (uint32_t block = tail; block <= head + 1; ++block) {
+            assert(next != block % SLOTS);
+        }
+        ++head;
+    }
+    assert(head - tail == SLOTS - 2);
+    assert((head + 2) % SLOTS == tail % SLOTS);
+    ++tail;
+    assert(dma_ring_can_advance(head - tail, SLOTS));
+}
+
 static void write_fixture(const char *path) {
     uint8_t bytes[WAV_HEADER_BYTES];
     wav_header(bytes, 16, 8 + TIMING_HEADER_BYTES + ANCHOR_BYTES);
@@ -63,6 +80,7 @@ static void write_fixture(const char *path) {
 
 int main(int argc, char **argv) {
     check_adc_cadence();
+    check_dma_ring();
     uint32_t utc;
     assert(utc_seconds(2027, 1, 15, 20, 0, 0, &utc) && utc == 1800043200);
     assert(utc_seconds(2024, 2, 29, 23, 59, 59, &utc));

@@ -70,7 +70,7 @@ static anchor_t *const anchor_buffers = (anchor_t *)(AM_EXTERNAL_SRAM_START_ADDR
                                                    AM_EXTERNAL_SRAM_SIZE_IN_BYTES - 16 * 1024);
 typedef char anchor_buffers_fit[2 * MAX_ANCHORS * sizeof(anchor_t) <= 16 * 1024 ? 1 : -1];
 
-static int16_t dma_primary[DMA_SAMPLES], dma_secondary[DMA_SAMPLES];
+static int16_t dma_discard[DMA_SAMPLES];
 static edge_t edges[EDGE_QUEUE], recent_pulses[RECENT_PULSES];
 static uart_byte_t uart_bytes[UART_QUEUE];
 static marker_t markers[EDGE_QUEUE];
@@ -104,6 +104,14 @@ static void set_failure(const char *error) {
     if (!failure) failure = error;
 }
 
+static void capture_fault(uint32_t flags) {
+    __atomic_fetch_or(&faults, flags, __ATOMIC_RELAXED);
+}
+
+static int16_t *audio_slot(uint32_t block) {
+    return ring + (block % RING_BLOCKS) * DMA_SAMPLES;
+}
+
 void AudioMoth_handleSwitchInterrupt(void) { }
 void AudioMoth_handleMicrophoneChangeInterrupt(void) { }
 void AudioMoth_handleMicrophoneInterrupt(int16_t sample) { (void)sample; }
@@ -124,27 +132,37 @@ void AudioMoth_usbApplicationPacketReceived(uint32_t type, uint8_t *rx, uint8_t 
 }
 
 void AudioMoth_handleDirectMemoryAccessInterrupt(bool primary, int16_t **next) {
-    int16_t *source = primary ? dma_primary : dma_secondary;
-    *next = source;
-
-    if (ADC_IntGet(ADC0) & ADC_IF_SINGLEOF) {
-        faults |= FAULT_ADC;
-        ADC_IntClear(ADC0, ADC_IF_SINGLEOF);
-    }
-    if (primary != ((audio_head & 1u) == 0)) faults |= FAULT_DMA;
-    unsigned queued = audio_head - audio_tail;
-    if (queued >= RING_BLOCKS) faults |= FAULT_RING;
+    /* The upstream handler always rearms this descriptor after the callback. */
+    *next = dma_discard;
     if (faults) return;
 
-    memcpy(ring + (audio_head % RING_BLOCKS) * DMA_SAMPLES, source, sizeof(dma_primary));
+    if (ADC_IntGet(ADC0) & ADC_IF_SINGLEOF) {
+        capture_fault(FAULT_ADC);
+        return;
+    }
+    const DMA_DESCRIPTOR_TypeDef *completed = (const void *)(primary ? DMA->CTRLBASE : DMA->ALTCTRLBASE);
+    const DMA_DESCRIPTOR_TypeDef *active = (const void *)(primary ? DMA->ALTCTRLBASE : DMA->CTRLBASE);
+    uint32_t head = audio_head;
+    if (primary != ((head & 1u) == 0) || (DMA->IF & DMA_IF_ERR) ||
+        (completed->CTRL & _DMA_CTRL_CYCLE_CTRL_MASK) != _DMA_CTRL_CYCLE_CTRL_INVALID ||
+        (active->CTRL & _DMA_CTRL_CYCLE_CTRL_MASK) != _DMA_CTRL_CYCLE_CTRL_PINGPONG) {
+        capture_fault(FAULT_DMA);
+        return;
+    }
+    unsigned queued = head - audio_tail;
+    if (!dma_ring_can_advance(queued, RING_BLOCKS)) {
+        capture_fault(FAULT_RING);
+        return;
+    }
+    *next = audio_slot(head + 2);
     if (queued + 1 > queue_peak) queue_peak = queued + 1;
     __DMB();
-    ++audio_head;
+    audio_head = head + 1;
 }
 
 static void enqueue_edge(uint64_t timer_ticks, bool high) {
     if (edge_head - edge_tail >= EDGE_QUEUE) {
-        faults |= FAULT_EDGE_QUEUE;
+        capture_fault(FAULT_EDGE_QUEUE);
         return;
     }
     if (high) ++pulse_sequence;
@@ -161,14 +179,14 @@ void TIMER3_IRQHandler(void) {
     TIMER_IntClear(TIMER3, flags);
     if (flags & TIMER_IF_OF) {
         uint32_t now_cycles = DWT->CYCCNT;
-        if (now_cycles - last_wrap_cycles >= 2u * CLOCK_WRAP_CYCLES) faults |= FAULT_TIMER;
+        if (now_cycles - last_wrap_cycles >= 2u * CLOCK_WRAP_CYCLES) capture_fault(FAULT_TIMER);
         last_wrap_cycles = now_cycles;
         timer_base += TIMER_WRAP_TICKS;
         ++wraps;
     }
     if ((flags & (TIMER_IF_ICBOF0 | TIMER_IF_ICBOF1 | TIMER_IF_ICBOF2)) ||
         (TIMER3->STATUS & (TIMER_STATUS_CCVBV0 | TIMER_STATUS_CCVBV1 | TIMER_STATUS_CCVBV2))) {
-        faults |= FAULT_TIMER;
+        capture_fault(FAULT_TIMER);
     }
     if (!(flags & (TIMER_IF_CC0 | TIMER_IF_CC1 | TIMER_IF_CC2))) return;
 
@@ -188,7 +206,7 @@ void TIMER3_IRQHandler(void) {
                            phase < INT32_MIN ? INT32_MIN : (int32_t)phase;
         if (block == 1) first_block_phase = last_block_phase;
         if (adc_block_phase_valid(phase)) verified_blocks = block;
-        else faults |= FAULT_CADENCE;
+        else capture_fault(FAULT_CADENCE);
     }
     if (!(flags & (TIMER_IF_CC1 | TIMER_IF_CC2))) return;
 
@@ -258,7 +276,7 @@ static bool setup_capture(void) {
     }
     (void)ADC_DataSingleGet(ADC0);
     ADC_IntClear(ADC0, ADC_IF_SINGLE | ADC_IF_SINGLEOF);
-    AudioMoth_initialiseDirectMemoryAccess(dma_primary, dma_secondary, DMA_SAMPLES);
+    AudioMoth_initialiseDirectMemoryAccess(audio_slot(0), audio_slot(1), DMA_SAMPLES);
 
     GPIO_PinModeSet(gpioPortA, 8, gpioModeInputPull, false);
     GPIO_IntConfig(gpioPortA, 8, false, false, false);
@@ -309,7 +327,6 @@ static bool setup_capture(void) {
 
     NVIC_SetPriorityGrouping(0);
     NVIC_SetPriority(TIMER3_IRQn, 0);
-    /* UART can fill its receive FIFO during a DMA block copy to external SRAM. */
     NVIC_SetPriority(UART1_RX_IRQn, 1);
     NVIC_SetPriority(DMA_IRQn, 2);
     TIMER_IntClear(TIMER3, _TIMER_IF_MASK);
@@ -336,6 +353,8 @@ static void stop_capture(void) {
     TIMER_Enable(TIMER3, false);
     NVIC_DisableIRQ(UART1_RX_IRQn);
     USART_Enable(UART1, usartDisable);
+    if (ADC_IntGet(ADC0) & ADC_IF_SINGLEOF) capture_fault(FAULT_ADC);
+    if (DMA->IF & DMA_IF_ERR) capture_fault(FAULT_DMA);
     AudioMoth_disableMicrophone();
     capture_active = false;
 }
@@ -373,7 +392,7 @@ static void status_file(const char *message) {
                           (unsigned long)audio_head, (unsigned long)verified_blocks,
                           (long)first_block_phase, (long)last_block_phase,
                           sample_count,
-                          (unsigned long)queue_peak, RING_BLOCKS,
+                          (unsigned long)queue_peak, RING_BLOCKS - 2,
                           (unsigned long)(worst_write_cycles / (CLOCK_HZ / 1000000)));
     if (length > 0 && length < (int)sizeof(line)) write_bytes(&file, line, (UINT)length);
     f_close(&file);
@@ -633,7 +652,7 @@ static void rotate_segment(void) {
 }
 
 static void consume_block(uint32_t block) {
-    const int16_t *samples = ring + (block % RING_BLOCKS) * DMA_SAMPLES;
+    const int16_t *samples = audio_slot(block);
     uint64_t first = (uint64_t)block * DMA_SAMPLES;
 
     for (uint32_t i = 0; i < DMA_SAMPLES && !failure; ) {
@@ -696,6 +715,10 @@ int main(void) {
     AudioMoth_getTime(&started_wait, NULL);
     uint32_t last_audio_head = 0, last_progress_wrap = 0;
     while (!failure && !done && !faults) {
+        if (DMA->IF & DMA_IF_ERR) {
+            capture_fault(FAULT_DMA);
+            break;
+        }
         /* PA8 owns EXTI8 during capture, so PD8 switch changes are polled. */
         if (AudioMoth_getSwitchPosition() == AM_SWITCH_USB) {
             set_failure("Recording cancelled by USB switch");
