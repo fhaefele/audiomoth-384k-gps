@@ -42,7 +42,7 @@ The aligner groups parts by device and session and joins adjacent parts before i
 
 If NMEA stops, the recorder continues counting PPS edges to check UTC when messages resume. If PPS also drops out, the elapsed time must fit only one whole-second count within the ±0.1% clock tolerance. Long outages can leave multiple possible UTC labels. In that case the recorder keeps saving raw audio and withholds new timing anchors while the ambiguity remains.
 
-`measure` expects one aligned session per recorder and a common broadband signal. It reports signed median and absolute p95, p99, and max delay for all six pairs. It searches within ±100 µs and rejects windows with no signal, a weak or boundary peak, or a competing peak at least 95% as high. Zero accepted windows means the delay is unknown. Use `--low-hz` and `--high-hz` to specify the bench signal's band. A narrow or periodic signal can create ambiguous correlation peaks.
+`measure` expects one aligned session per recorder and a common broadband signal. It reports signed median and absolute p95, p99, and max delay for all six pairs. It searches within ±100 µs and rejects windows with no signal, a weak or boundary peak, or a competing peak at least 95% as high. The selected band must contain at least 1% of the full spectrum's amplitude norm after removing DC and applying the window. Zero accepted windows means the delay is unknown. Use `--low-hz` and `--high-hz` to specify the bench signal's band. A narrow or periodic signal can create ambiguous correlation peaks.
 
 ## WAV timing format
 

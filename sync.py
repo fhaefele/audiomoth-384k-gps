@@ -522,15 +522,17 @@ def delay_us(
         return None
     max_lag = int(100e-6 * RATE * oversampling)
     correlation = np.fft.irfft(y * x.conj(), fft_size * oversampling)
-    nearby = np.concatenate((correlation[-max_lag:], correlation[: max_lag + 1]))
+    # Keep one neighbor outside each limit to test for peaks at both limits.
+    padded = np.concatenate((correlation[-max_lag - 1 :], correlation[: max_lag + 2]))
+    nearby = padded[1:-1]
     peak = int(np.argmax(nearby))
     coefficient = nearby[peak] * fft_size * oversampling / (2 * scale)
     if peak in (0, 2 * max_lag) or coefficient < 0.6:
         return None
     # A pure tone can have near-perfect correlation at many different lags.
     # Compare local maxima, not adjacent samples of the oversampled peak.
-    maxima = (nearby[1:-1] > nearby[:-2]) & (nearby[1:-1] >= nearby[2:])
-    if np.count_nonzero(maxima & (nearby[1:-1] >= 0.95 * nearby[peak])) != 1:
+    maxima = (nearby > padded[:-2]) & (nearby >= padded[2:])
+    if np.count_nonzero(maxima & (nearby >= 0.95 * nearby[peak])) != 1:
         return None
     return (peak - max_lag) * 1e6 / (RATE * oversampling)
 
@@ -622,9 +624,13 @@ def measure(
                     data = np.frombuffer(wav.readframes(size), dtype="<i2")
                 if len(data) != size:
                     raise ValueError(f"{path}: incomplete bench window")
-                transforms.append(
-                    np.fft.rfft((data - data.mean()) * taper, fft_size) * band
-                )
+                spectrum = np.fft.rfft((data - data.mean()) * taper, fft_size)
+                selected_band = spectrum * band
+                # Normalizing an almost empty band can amplify the quantization
+                # harmonics of an out-of-band tone into a perfect correlation.
+                if np.linalg.norm(selected_band) < 0.01 * np.linalg.norm(spectrum):
+                    selected_band.fill(0)
+                transforms.append(selected_band)
             for (left, right), values in results.items():
                 delay = delay_us(
                     transforms[left], transforms[right], fft_size, oversampling
