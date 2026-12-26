@@ -16,6 +16,30 @@ static void check_rmc(const char *payload, bool accepted, uint32_t expected) {
     assert(!parse_rmc_utc(sentence, &utc));
 }
 
+static void check_adc_cadence(void) {
+    assert(CLOCK_HZ == SAMPLE_RATE * SAMPLE_TICKS);
+    assert(ADC_CONVERSION_TICKS < SAMPLE_TICKS);
+    const uint32_t blocks[] = {1, 4, 5, 4194, 4195, 28800u * SAMPLE_RATE / (uint64_t)DMA_SAMPLES};
+    for (size_t i = 0; i < sizeof(blocks) / sizeof(blocks[0]); ++i) {
+        uint32_t block = blocks[i];
+        int64_t trigger = (int64_t)block * DMA_SAMPLES * SAMPLE_TICKS;
+        int64_t completion = trigger + ADC_CONVERSION_TICKS;
+        for (int jitter = -16; jitter <= 16; ++jitter) {
+            uint64_t observed = (completion + jitter) / CAPTURE_DIVIDER;
+            uint64_t now = observed + 20;
+            int64_t phase = adc_block_phase(extend_capture(now, (uint16_t)observed), block);
+            assert(adc_block_phase_valid(phase));
+
+            /* A missed trigger shifts every subsequent completed block by one sample. */
+            uint64_t skipped = (completion + jitter + SAMPLE_TICKS) / CAPTURE_DIVIDER;
+            uint64_t extra = (completion + jitter - SAMPLE_TICKS) / CAPTURE_DIVIDER;
+            assert(!adc_block_phase_valid(adc_block_phase(skipped, block)));
+            assert(!adc_block_phase_valid(adc_block_phase(extra, block)));
+            assert(!adc_block_phase_valid(adc_block_phase(observed, block + 1)));
+        }
+    }
+}
+
 static void write_fixture(const char *path) {
     uint8_t bytes[WAV_HEADER_BYTES];
     wav_header(bytes, 16, 8 + TIMING_HEADER_BYTES + ANCHOR_BYTES);
@@ -38,6 +62,7 @@ static void write_fixture(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    check_adc_cadence();
     uint32_t utc;
     assert(utc_seconds(2027, 1, 15, 20, 0, 0, &utc) && utc == 1800043200);
     assert(utc_seconds(2024, 2, 29, 23, 59, 59, &utc));

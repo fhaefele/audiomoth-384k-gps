@@ -14,7 +14,6 @@
 #include "timing.h"
 
 enum {
-    DMA_SAMPLES = 1024,
     WRITE_SAMPLES = 8192,
     RING_BLOCKS = (AM_EXTERNAL_SRAM_SIZE_IN_BYTES - 32 * 1024) / (2 * DMA_SAMPLES),
     UART_QUEUE = 512,
@@ -24,13 +23,14 @@ enum {
     FIRST_SAMPLE_TICKS = SAMPLE_TICKS + ADC_APERTURE_TICKS,
     TIMER_WRAP_TICKS = 65536,
     CLOCK_WRAP_CYCLES = TIMER_WRAP_TICKS * CAPTURE_DIVIDER,
-    CAPTURE_FLAGS = TIMER_IF_OF | TIMER_IF_CC1 | TIMER_IF_CC2 |
-                    TIMER_IF_ICBOF1 | TIMER_IF_ICBOF2,
+    CAPTURE_FLAGS = TIMER_IF_OF | TIMER_IF_CC0 | TIMER_IF_CC1 | TIMER_IF_CC2 |
+                    TIMER_IF_ICBOF0 | TIMER_IF_ICBOF1 | TIMER_IF_ICBOF2,
     FAULT_RING = 1,
     FAULT_ADC = 2,
     FAULT_TIMER = 4,
     FAULT_EDGE_QUEUE = 8,
     FAULT_DMA = 16,
+    FAULT_CADENCE = 32,
     INPUT_LEVEL_UNKNOWN = 0,
     INPUT_LEVEL_LOW = 1,
     INPUT_LEVEL_HIGH = 2
@@ -76,13 +76,15 @@ static uart_byte_t uart_bytes[UART_QUEUE];
 static marker_t markers[EDGE_QUEUE];
 static volatile uint32_t audio_head, audio_tail, edge_head, edge_tail, uart_head, uart_tail;
 static volatile uint32_t faults, uart_loss, pulse_sequence, wraps;
+static volatile uint32_t verified_blocks;
 static uint64_t timer_base;
 static uint32_t last_wrap_cycles;
+static int32_t first_block_phase, last_block_phase;
 static uint32_t queue_peak, worst_write_cycles;
 static uint32_t marker_head, marker_tail;
 static unsigned pps_level;
 static bool invert_microphone;
-static uint64_t device_id, session_id, wanted_end;
+static uint64_t device_id, session_id, wanted_end, samples_written;
 static uint32_t start_utc, segment_number, staging_count, references;
 static bool started, done, waiting_for_final_anchor;
 static bool capture_active;
@@ -164,10 +166,13 @@ void TIMER3_IRQHandler(void) {
         timer_base += TIMER_WRAP_TICKS;
         ++wraps;
     }
-    if ((flags & (TIMER_IF_ICBOF1 | TIMER_IF_ICBOF2)) ||
-        (TIMER3->STATUS & (TIMER_STATUS_CCVBV1 | TIMER_STATUS_CCVBV2))) faults |= FAULT_TIMER;
-    if (!(flags & (TIMER_IF_CC1 | TIMER_IF_CC2))) return;
+    if ((flags & (TIMER_IF_ICBOF0 | TIMER_IF_ICBOF1 | TIMER_IF_ICBOF2)) ||
+        (TIMER3->STATUS & (TIMER_STATUS_CCVBV0 | TIMER_STATUS_CCVBV1 | TIMER_STATUS_CCVBV2))) {
+        faults |= FAULT_TIMER;
+    }
+    if (!(flags & (TIMER_IF_CC0 | TIMER_IF_CC1 | TIMER_IF_CC2))) return;
 
+    uint16_t adc = flags & TIMER_IF_CC0 ? TIMER_CaptureGet(TIMER3, 0) : 0;
     uint16_t rising = flags & TIMER_IF_CC1 ? TIMER_CaptureGet(TIMER3, 1) : 0;
     uint16_t falling = flags & TIMER_IF_CC2 ? TIMER_CaptureGet(TIMER3, 2) : 0;
     uint16_t now = TIMER_CounterGet(TIMER3);
@@ -175,6 +180,17 @@ void TIMER3_IRQHandler(void) {
     if ((TIMER3->IF & TIMER_IF_OF) && now < TIMER_WRAP_TICKS / 2) {
         now_extended += TIMER_WRAP_TICKS;
     }
+
+    if ((flags & TIMER_IF_CC0) && !faults) {
+        uint32_t block = verified_blocks + 1;
+        int64_t phase = adc_block_phase(extend_capture(now_extended, adc), block);
+        last_block_phase = phase > INT32_MAX ? INT32_MAX :
+                           phase < INT32_MIN ? INT32_MIN : (int32_t)phase;
+        if (block == 1) first_block_phase = last_block_phase;
+        if (adc_block_phase_valid(phase)) verified_blocks = block;
+        else faults |= FAULT_CADENCE;
+    }
+    if (!(flags & (TIMER_IF_CC1 | TIMER_IF_CC2))) return;
 
     uint64_t rise = extend_capture(now_extended, rising);
     uint64_t fall = extend_capture(now_extended, falling);
@@ -222,10 +238,12 @@ static bool setup_capture(void) {
         CMU_ClockFreqGet(cmuClock_TIMER3) != CLOCK_HZ) return false;
 
     AudioMoth_ignoreExternalMicrophone(true);
-    AudioMoth_enableMicrophone(AM_NORMAL_GAIN_RANGE, settings.gain, 4, 16, 1);
+    AudioMoth_enableMicrophone(AM_NORMAL_GAIN_RANGE, settings.gain, ADC_CLOCK_DIVIDER,
+                               ADC_ACQUISITION_CYCLES, 1);
     invert_microphone = AudioMoth_hasInvertedOutput();
 
     CMU_ClockEnable(cmuClock_PRS, true);
+    CMU_ClockEnable(cmuClock_TIMER0, true);
     CMU_ClockEnable(cmuClock_TIMER2, true);
     CMU_ClockEnable(cmuClock_TIMER3, true);
 
@@ -248,21 +266,40 @@ static bool setup_capture(void) {
     PRS_SourceSignalSet(0, PRS_CH_CTRL_SOURCESEL_TIMER2, PRS_CH_CTRL_SIGSEL_TIMER2OF, prsEdgeOff);
     PRS_SourceSignalSet(1, PRS_CH_CTRL_SOURCESEL_GPIOH, PRS_CH_CTRL_SIGSEL_GPIOPIN8, prsEdgeOff);
     PRS_SourceSignalSet(2, 0, 0, prsEdgeOff);
+    PRS_SourceSignalSet(3, PRS_CH_CTRL_SOURCESEL_ADC0, PRS_CH_CTRL_SIGSEL_ADC0SINGLE, prsEdgeOff);
+    PRS_SourceSignalSet(4, PRS_CH_CTRL_SOURCESEL_TIMER0, PRS_CH_CTRL_SIGSEL_TIMER0OF, prsEdgeOff);
 
     TIMER_Init_TypeDef timer = TIMER_INIT_DEFAULT;
     timer.enable = false;
     timer.riseAction = timerInputActionStart;
     TIMER_Init(TIMER2, &timer);
     TIMER_TopSet(TIMER2, SAMPLE_TICKS - 1);
+
+    timer.riseAction = timerInputActionNone;
     timer.prescale = timerPrescale8;
+    timer.sync = true;
     TIMER_Init(TIMER3, &timer);
     TIMER_TopSet(TIMER3, TIMER_WRAP_TICKS - 1);
+
+    /* TIMER0 clocks from actual ADC results. Stamp every block's final
+       conversion in TIMER3 independently of DMA and interrupt latency. */
+    TIMER_Init_TypeDef adc_counter = TIMER_INIT_DEFAULT;
+    adc_counter.enable = false;
+    adc_counter.clkSel = timerClkSelCC1;
+    adc_counter.sync = true;
+    TIMER_Init(TIMER0, &adc_counter);
+    TIMER_TopSet(TIMER0, DMA_SAMPLES - 1);
 
     TIMER_InitCC_TypeDef capture = TIMER_INITCC_DEFAULT;
     capture.prsInput = true;
     capture.prsSel = timerPRSSELCh2;
     capture.mode = timerCCModeCapture;
     TIMER_InitCC(TIMER2, 0, &capture);
+    capture.prsSel = timerPRSSELCh3;
+    capture.mode = timerCCModeOff;
+    TIMER_InitCC(TIMER0, 1, &capture);
+    capture.prsSel = timerPRSSELCh4;
+    capture.mode = timerCCModeCapture;
     TIMER_InitCC(TIMER3, 0, &capture);
 
     capture.prsSel = timerPRSSELCh1;
@@ -285,8 +322,8 @@ static bool setup_capture(void) {
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
     capture_active = true;
 
-    /* With software ADC_START omitted, the first ADC conversion is triggered
-       by the first TIMER2 overflow. Both counters start on the same PRS pulse. */
+    /* TIMER2 starts on the PRS pulse and synchronously starts TIMER0 and TIMER3.
+       The first TIMER2 overflow triggers the first ADC conversion. */
     PRS_PulseTrigger(1u << 2);
     return true;
 }
@@ -294,6 +331,7 @@ static bool setup_capture(void) {
 static void stop_capture(void) {
     if (!capture_active) return;
     TIMER_Enable(TIMER2, false);
+    TIMER_Enable(TIMER0, false);
     NVIC_DisableIRQ(TIMER3_IRQn);
     TIMER_Enable(TIMER3, false);
     NVIC_DisableIRQ(UART1_RX_IRQn);
@@ -314,14 +352,28 @@ static bool write_bytes(FIL *file, const void *data, UINT size) {
 static void status_file(const char *message) {
     FIL file;
     if (f_open(&file, "STATUS.TXT", FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) return;
-    char line[256];
+    char sample_count[24];
+    if (samples_written >= 1000000000u) {
+        snprintf(sample_count, sizeof(sample_count), "%lu%09lu",
+                 (unsigned long)(samples_written / 1000000000u),
+                 (unsigned long)(samples_written % 1000000000u));
+    } else {
+        snprintf(sample_count, sizeof(sample_count), "%lu", (unsigned long)samples_written);
+    }
+    char line[512];
     int length = snprintf(line, sizeof(line),
                           "%s\r\ncapture_flags=%lu\r\nuart_losses=%lu\r\n"
                           "pps_edges=%lu\r\nutc_anchors=%lu\r\n"
-                          "dma_blocks=%lu\r\nqueue_peak=%lu/%u\r\nlongest_write_us=%lu\r\n",
+                          "dma_blocks=%lu\r\nverified_adc_blocks=%lu\r\n"
+                          "first_adc_phase_ticks=%ld\r\nlast_adc_phase_ticks=%ld\r\n"
+                          "samples_written=%s\r\n"
+                          "queue_peak=%lu/%u\r\nlongest_write_us=%lu\r\n",
                           message, (unsigned long)faults, (unsigned long)uart_loss,
                           (unsigned long)pulse_sequence, (unsigned long)references,
-                          (unsigned long)audio_head, (unsigned long)queue_peak, RING_BLOCKS,
+                          (unsigned long)audio_head, (unsigned long)verified_blocks,
+                          (long)first_block_phase, (long)last_block_phase,
+                          sample_count,
+                          (unsigned long)queue_peak, RING_BLOCKS,
                           (unsigned long)(worst_write_cycles / (CLOCK_HZ / 1000000)));
     if (length > 0 && length < (int)sizeof(line)) write_bytes(&file, line, (UINT)length);
     f_close(&file);
@@ -401,17 +453,19 @@ static bool flush_pcm(void) {
         return false;
     }
     current->written += staging_count;
+    samples_written += staging_count;
     staging_count = 0;
     return true;
 }
 
 static bool close_segment(segment_t *segment, bool complete) {
     if (!segment || !segment->open) return true;
+    bool length_ok = !complete || segment->written == segment->end - segment->first;
     uint32_t payload = TIMING_HEADER_BYTES + segment->anchor_count * ANCHOR_BYTES;
     const uint8_t chunk[8] = {'m', 'p', 'p', 's', (uint8_t)payload, (uint8_t)(payload >> 8), 0, 0};
     uint8_t header[WAV_HEADER_BYTES];
     timing_header(header, device_id, session_id, segment->first,
-                  complete ? 0 : FILE_CAPTURE_FAULT, segment->anchor_count);
+                  complete && length_ok ? 0 : FILE_CAPTURE_FAULT, segment->anchor_count);
     FSIZE_t pcm_end = WAV_HEADER_BYTES + (FSIZE_t)segment->written * 2;
     bool ok = (f_tell(&segment->file) == pcm_end ||
                (f_lseek(&segment->file, pcm_end) == FR_OK && f_truncate(&segment->file) == FR_OK)) &&
@@ -433,7 +487,7 @@ static bool close_segment(segment_t *segment, bool complete) {
     FRESULT closed = f_close(&segment->file);
     segment->open = false;
     if (!ok || closed != FR_OK) return false;
-    return f_rename(segment->partial, segment->final) == FR_OK;
+    return f_rename(segment->partial, segment->final) == FR_OK && length_ok;
 }
 
 static bool has_end_anchor(const segment_t *segment) {
@@ -652,6 +706,7 @@ int main(void) {
            publishes their samples or UART associates a byte with the edge. */
         __disable_irq();
         uint32_t audio_ready = audio_head, edge_ready = edge_head, uart_ready = uart_head;
+        if (audio_ready > verified_blocks) audio_ready = verified_blocks;
         __DMB();
         __enable_irq();
         handle_edges(edge_ready, uart_ready);
@@ -670,7 +725,7 @@ int main(void) {
             ++audio_tail;
         } else {
             AudioMoth_feedWatchdog();
-            if (audio_head) {
+            if (audio_ready) {
                 AudioMoth_sleep();
             } else {
                 AudioMoth_getTime(&now, NULL);
@@ -682,16 +737,16 @@ int main(void) {
         if (!started && consumed >= last_reference + 120 * (uint64_t)SAMPLE_RATE) {
             set_failure("No validated PPS/NMEA mapping within 120 seconds");
         }
-        uint32_t produced = audio_head;
-        if (produced != last_audio_head) {
-            last_audio_head = produced;
+        if (audio_ready != last_audio_head) {
+            last_audio_head = audio_ready;
             last_progress_wrap = wraps;
         } else if (wraps - last_progress_wrap > 10) {
-            set_failure("Audio DMA stopped producing blocks");
+            set_failure("ADC cadence or DMA stopped producing verified blocks");
         }
     }
 
     stop_capture();
+    if (faults & FAULT_CADENCE) set_failure("ADC did not complete one conversion per sample trigger");
     if (faults) set_failure("Capture stopped after ADC, DMA, PPS, or buffer error");
     if (sd_ok) {
         bool data_ok = !current || flush_pcm();
