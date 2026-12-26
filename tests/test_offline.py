@@ -195,6 +195,18 @@ class OfflineTests(unittest.TestCase):
                 pair["median_delay_us"], delay * 1e6 / RATE, delta=0.1
             )
 
+    def test_bench_rejects_truncation_after_selected_window(self) -> None:
+        source = np.random.default_rng(42).integers(
+            -8000, 8000, 3 * 4096, dtype=np.int16
+        )
+        report = self.bench_report(source, [0] * 4)
+        path = self.root / report[0]["files"][0]["file"]
+        # One window selects the middle third. Keep that window and the
+        # original header, but remove the last third of the PCM.
+        path.write_bytes(path.read_bytes()[:-8192])
+        with self.assertRaisesRegex(ValueError, "truncated bench WAV"):
+            measure(report, self.root, 1, 20_000, 160_000)
+
     def test_bad_marker_and_truncation_are_rejected(self) -> None:
         path = self.root / "bad.WAV"
         write_fixture(

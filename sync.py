@@ -605,6 +605,7 @@ def measure(
     }
     dropped = dict.fromkeys(results, 0)
     skipped = 0
+    verified_paths = set()
     for start, available, files in spans:
         for index in selected:
             if not skipped <= index < skipped + available:
@@ -619,10 +620,17 @@ def measure(
                         2,
                     ):
                         raise ValueError(f"{path}: expected mono 384 kHz PCM16")
-                    if wav.getnframes() != end - first:
-                        raise ValueError(
-                            f"{path}: length disagrees with UTC grid report"
-                        )
+                    if path not in verified_paths:
+                        if wav.getnframes() != end - first:
+                            raise ValueError(
+                                f"{path}: length disagrees with UTC grid report"
+                            )
+                        # The header can still claim the original length after
+                        # an interrupted copy. Check beyond the chosen windows.
+                        wav.setpos(wav.getnframes() - 1)
+                        if len(wav.readframes(1)) != 2:
+                            raise ValueError(f"{path}: truncated bench WAV")
+                        verified_paths.add(path)
                     wav.setpos(sample - first)
                     data = np.frombuffer(wav.readframes(size), dtype="<i2")
                 if len(data) != size:
