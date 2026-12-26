@@ -142,12 +142,18 @@ int64_t sample_at_or_after(int64_t ticks) {
     return ticks / SAMPLE_TICKS + (ticks % SAMPLE_TICKS > 0);
 }
 
+static bool elapsed_valid(int64_t elapsed, uint32_t seconds) {
+    int64_t expected = (int64_t)seconds * CLOCK_HZ;
+    return elapsed >= expected - expected / 1000 && elapsed <= expected + expected / 1000;
+}
+
+bool gps_elapsed_valid(const anchor_t *previous, int64_t ticks, uint32_t utc) {
+    return utc > previous->utc && elapsed_valid(ticks - previous->ticks, utc - previous->utc);
+}
+
 static bool consecutive_pulses(uint32_t first_sequence, int64_t first_ticks,
                                uint32_t sequence, int64_t ticks) {
-    int64_t elapsed = ticks - first_ticks;
-    return sequence - first_sequence == 1 &&
-           elapsed >= CLOCK_HZ - CLOCK_HZ / 1000 &&
-           elapsed <= CLOCK_HZ + CLOCK_HZ / 1000;
+    return sequence - first_sequence == 1 && elapsed_valid(ticks - first_ticks, 1);
 }
 
 /* Count only PCM in the file, excluding the extra anchors on either side
@@ -171,7 +177,10 @@ uint32_t bracketed_samples(const anchor_t *anchors, uint32_t count,
 }
 
 bool gps_label(gps_time_t *time, uint32_t sequence, int64_t ticks, uint32_t utc) {
-    if (time->consecutive && sequence <= time->sequence) return false;
+    /* If PPS stops while RMC continues, later sentences still carry the
+       previous edge number. Never relabel that edge or predict from it. */
+    if (sequence == time->sequence && utc != time->utc) time->consecutive = 0;
+    if (sequence <= time->sequence) return false;
     bool continuous = time->consecutive && time->utc + 1 == utc &&
                       consecutive_pulses(time->sequence, time->ticks, sequence, ticks);
     unsigned count = continuous ? 2 : 1;

@@ -161,6 +161,21 @@ int main(int argc, char **argv) {
     assert(!gps_label(&clock, 12, 3 * CLOCK_HZ + 350, 1800000003));
     assert(gps_label(&clock, 13, 4 * CLOCK_HZ + 360, 1800000004));
     assert(gps_predict(&clock, 14, 5 * CLOCK_HZ + 365) == 1800000005);
+    /* PPS disappears while RMC keeps arriving. A matching duplicate is
+       harmless. A different UTC for the same pulse must break lock. */
+    assert(!gps_label(&clock, 13, clock.ticks, 1800000004));
+    assert(gps_predict(&clock, 14, 5 * CLOCK_HZ + 365) == 1800000005);
+    assert(!gps_label(&clock, 13, clock.ticks, 1800000005));
+    assert(!gps_predict(&clock, 14, 5 * CLOCK_HZ + 365));
+    assert(!gps_label(&clock, 14, 6 * CLOCK_HZ + 370, 1800000006));
+    assert(gps_label(&clock, 15, 7 * CLOCK_HZ + 380, 1800000007));
+    anchor_t previous = {4 * CLOCK_HZ + 360, 1800000004, ANCHOR_VALID, 13};
+    assert(gps_elapsed_valid(&previous, clock.ticks, clock.utc));
+    assert(!gps_elapsed_valid(&previous, clock.ticks, clock.utc + 1));
+    assert(!gps_elapsed_valid(&previous, clock.ticks, clock.utc - 1));
+    assert(!gps_elapsed_valid(&previous, clock.ticks, clock.utc - 86400));
+    assert(gps_elapsed_valid(&previous, previous.ticks + INT64_C(28800) * CLOCK_HZ,
+                             previous.utc + 28800));
 
     assert(microphone_word(1024, false, true) == 16385);
     assert(microphone_word(-2048, false, false) == -32768);

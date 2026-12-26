@@ -97,6 +97,7 @@ static uint32_t predicted_start_utc;
 static segment_t segments[2];
 static segment_t *current, *closing;
 static gps_time_t gps_time;
+static size_t sentence_length;
 static settings_t settings;
 static uint8_t firmware_version[AM_FIRMWARE_VERSION_LENGTH] = {0, 1, 0};
 static uint8_t firmware_description[AM_FIRMWARE_DESCRIPTION_LENGTH] = "384k GPS Prototype";
@@ -591,17 +592,15 @@ static void accept_rmc(uint32_t utc, uint32_t sequence) {
     if (!sequence) return;
     edge_t edge = recent_pulses[sequence % RECENT_PULSES];
     if (!edge.high || edge.sequence != sequence) return;
-    if (sequence == gps_time.sequence && utc != gps_time.utc) {
-        set_failure("Conflicting UTC labels for the same PPS edge");
-        return;
-    }
-    if (sequence <= gps_time.sequence) return;
-    bool consecutive = gps_label(&gps_time, sequence, edge.ticks, utc);
     if (sequence == predicted_start_sequence && utc != predicted_start_utc) {
-        set_failure("NMEA disagreed with the scheduled start PPS");
+        /* Missing PPS can leave a later RMC tagged with the start edge. */
+        gps_time.consecutive = 0;
         return;
     }
-    if (!consecutive) return;
+    if (!gps_label(&gps_time, sequence, edge.ticks, utc)) return;
+    /* Two internally consistent RMCs after a dropout can still be a second
+       (or a day) off. Keep the PCM, but never move an active UTC timeline. */
+    if (started && !gps_elapsed_valid(&last_anchor, edge.ticks, utc)) return;
     anchor_t anchor = {edge.ticks, utc, ANCHOR_VALID, sequence};
     last_anchor = anchor;
     last_anchor_available = true;
@@ -612,15 +611,8 @@ static void accept_rmc(uint32_t utc, uint32_t sequence) {
 }
 
 static void handle_uart(uint32_t ready, uint32_t before_sequence) {
-    static uint32_t sentence_sequence, losses_seen;
-    static size_t length;
+    static uint32_t sentence_sequence;
     static char sentence[128];
-
-    if (losses_seen != uart_loss) {
-        losses_seen = uart_loss;
-        length = 0;
-        gps_time.consecutive = 0;
-    }
 
     while (uart_tail != ready && !failure) {
         uart_byte_t entry = uart_bytes[uart_tail % UART_QUEUE];
@@ -630,17 +622,17 @@ static void handle_uart(uint32_t ready, uint32_t before_sequence) {
         if (entry.byte == '$') {
             sentence_sequence = entry.sequence;
             sentence[0] = '$';
-            length = 1;
-        } else if (length && (entry.byte == '\n' || entry.byte == '\r')) {
-            sentence[length] = 0;
+            sentence_length = 1;
+        } else if (sentence_length && (entry.byte == '\n' || entry.byte == '\r')) {
+            sentence[sentence_length] = 0;
             uint32_t utc;
             if (parse_rmc_utc(sentence, &utc)) accept_rmc(utc, sentence_sequence);
-            length = 0;
-        } else if (length && length < sizeof(sentence) - 1 &&
+            sentence_length = 0;
+        } else if (sentence_length && sentence_length < sizeof(sentence) - 1 &&
                    entry.byte >= ' ' && entry.byte <= '~') {
-            sentence[length++] = (char)entry.byte;
+            sentence[sentence_length++] = (char)entry.byte;
         } else {
-            length = 0;
+            sentence_length = 0;
         }
     }
 }
@@ -738,7 +730,7 @@ int main(void) {
 
     uint32_t started_wait, now;
     AudioMoth_getTime(&started_wait, NULL);
-    uint32_t last_audio_head = 0, last_progress_wrap = 0;
+    uint32_t last_audio_head = 0, last_progress_wrap = 0, losses_seen = 0;
     while (!failure && !done && !faults) {
         if (DMA->IF & DMA_IF_ERR) {
             capture_fault(FAULT_DMA);
@@ -754,6 +746,7 @@ int main(void) {
            publishes their samples or UART associates a byte with the edge. */
         __disable_irq();
         uint32_t audio_ready = audio_head, edge_ready = edge_head, uart_ready = uart_head;
+        uint32_t losses = uart_loss;
         if (audio_ready > verified_blocks) audio_ready = verified_blocks;
         uint32_t progress_wrap = wraps;
         __DMB();
@@ -765,6 +758,14 @@ int main(void) {
         } else if (progress_wrap - last_progress_wrap > 10) {
             set_failure("ADC cadence or DMA stopped producing verified blocks");
             break;
+        }
+        /* Discard the whole snapshot on loss. A prefix still in the ring
+           must not be joined to bytes received after the dropped byte. */
+        if (losses != losses_seen) {
+            losses_seen = losses;
+            uart_tail = uart_ready;
+            sentence_length = 0;
+            gps_time.consecutive = 0;
         }
         handle_edges(edge_ready, uart_ready);
         handle_uart(uart_ready, UINT32_MAX);
