@@ -162,14 +162,15 @@ class OfflineTests(unittest.TestCase):
 
     def test_bench_rejects_competing_peaks_at_lag_limits(self) -> None:
         time = np.arange(4096) / RATE
-        # Competing peaks land at +/-1228 oversampled steps, the search limits.
-        source = 5000 * (
-            np.sin(2 * np.pi * 30021 * time) + np.sin(2 * np.pi * 40028 * time)
-        )
-        report = self.bench_report(source, [0] * 4)
-        for pair in measure(report, self.root, 1, 20_000, 160_000):
-            self.assertEqual(pair["windows"], 0)
-            self.assertEqual(pair["rejected_windows"], 1)
+        # Near 100 us the secondary peaks can round to bin 1228 or 1229.
+        for fundamental in (10007, 10001, 10000):
+            with self.subTest(fundamental=fundamental):
+                phase = 2 * np.pi * fundamental * time
+                source = 5000 * (np.sin(3 * phase) + np.sin(4 * phase))
+                report = self.bench_report(source, [0] * 4)
+                for pair in measure(report, self.root, 1, 20_000, 160_000):
+                    self.assertEqual(pair["windows"], 0)
+                    self.assertEqual(pair["rejected_windows"], 1)
 
     def test_bench_checks_inputs_against_report(self) -> None:
         report = self.bench_report(np.zeros(8192), [0] * 4)

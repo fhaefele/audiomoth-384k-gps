@@ -7,6 +7,7 @@ import bisect
 import errno
 import itertools
 import json
+import math
 import os
 import shutil
 import struct
@@ -520,7 +521,9 @@ def delay_us(
     scale = np.linalg.norm(x) * np.linalg.norm(y)
     if not scale:
         return None
-    max_lag = int(100e-6 * RATE * oversampling)
+    # 100 us is 1228.8 steps at 32x. A competing peak just inside the
+    # limit can round to bin 1229, which must participate in the search.
+    max_lag = math.ceil(100e-6 * RATE * oversampling)
     correlation = np.fft.irfft(y * x.conj(), fft_size * oversampling)
     # Keep one neighbor outside each limit to test for peaks at both limits.
     padded = np.concatenate((correlation[-max_lag - 1 :], correlation[: max_lag + 2]))
