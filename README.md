@@ -40,7 +40,7 @@ uv run --locked sync.py measure utc-grid.json --input-dir aligned > pairwise-del
 
 The aligner groups parts by device and session and joins adjacent parts before interpolation so rollover does not interrupt the resampling window. It strips PPS from the audio, applies band-limited fractional-delay interpolation, and writes aligned PCM. The report gives each output's Unix UTC second and integer sample offset within that second. Use both fields when comparing arrival times. Each input segment is self-contained and a CSV is unnecessary. The tool reports flagged captures, missing file parts, and markers inconsistent with their metadata. It splits output around unusable PPS intervals and trims samples without valid bracketing anchors or interpolation support.
 
-`measure` expects one aligned session per recorder and a common broadband signal. It reports signed median and absolute p95, p99, and max delay for all six pairs. It searches within ±100 µs and reports rejected windows. Use `--low-hz` and `--high-hz` to specify the bench signal's band. A narrow or periodic signal can create ambiguous correlation peaks.
+`measure` expects one aligned session per recorder and a common broadband signal. It reports signed median and absolute p95, p99, and max delay for all six pairs. It searches within ±100 µs and rejects windows with no signal, a weak or boundary peak, or a competing peak at least 95% as high. Zero accepted windows means the delay is unknown. Use `--low-hz` and `--high-hz` to specify the bench signal's band. A narrow or periodic signal can create ambiguous correlation peaks.
 
 ## WAV timing format
 

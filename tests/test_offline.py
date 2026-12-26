@@ -124,10 +124,8 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(len(report[0]["files"]), 2)
         self.assertEqual(report[0]["aligned_seconds"], 2)
 
-    def test_bench_measures_nonzero_delays_for_all_six_pairs(self) -> None:
-        source = np.random.default_rng(42).integers(-8000, 8000, RATE, dtype=np.int16)
+    def bench_report(self, source: np.ndarray, shifts: list[int]) -> list[dict]:
         report = []
-        shifts = [0, 2, -3, 5]
         for device, delay in enumerate(shifts):
             name = f"device-{device}.WAV"
             with wave.open(str(self.root / name), "wb") as writer:
@@ -147,6 +145,33 @@ class OfflineTests(unittest.TestCase):
                     ],
                 }
             )
+        return report
+
+    def test_bench_rejects_constant_and_periodic_signals(self) -> None:
+        for source in (
+            np.full(4096, 1200),
+            5000 * np.sin(2 * np.pi * 48_000 * np.arange(4096) / RATE),
+        ):
+            report = self.bench_report(source, [0, 2, -3, 5])
+            for pair in measure(report, self.root, 1, 20_000, 160_000):
+                self.assertEqual(pair["windows"], 0)
+                self.assertEqual(pair["rejected_windows"], 1)
+                self.assertIsNone(pair["median_delay_us"])
+
+    def test_bench_checks_inputs_against_report(self) -> None:
+        report = self.bench_report(np.zeros(8192), [0] * 4)
+        item = report[1]["files"][0]
+        item["samples"] -= 1
+        with self.assertRaisesRegex(ValueError, "length disagrees"):
+            measure(report, self.root, 1, 20_000, 160_000)
+        item["file"] = report[0]["files"][0]["file"]
+        with self.assertRaisesRegex(ValueError, "repeated WAV"):
+            measure(report, self.root, 1, 20_000, 160_000)
+
+    def test_bench_measures_nonzero_delays_for_all_six_pairs(self) -> None:
+        source = np.random.default_rng(42).integers(-8000, 8000, RATE, dtype=np.int16)
+        shifts = [0, 2, -3, 5]
+        report = self.bench_report(source, shifts)
         result = measure(report, self.root, 3, 20_000, 160_000)
         self.assertEqual(len(result), 6)
         for pair in result:
