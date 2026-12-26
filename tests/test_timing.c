@@ -16,6 +16,45 @@ static void check_rmc(const char *payload, bool accepted, uint32_t expected) {
     assert(!parse_rmc_utc(sentence, &utc));
 }
 
+static void check_adc_cadence(uint32_t first_block) {
+    /* Each block advances TIMER3 by 16,000 counts, giving 512 alignments
+       with its 16-bit rollover. */
+    for (uint32_t block = first_block; block < first_block + 512; ++block) {
+        int64_t trigger = (int64_t)block * DMA_SAMPLES * SAMPLE_TICKS;
+        int64_t completion = trigger + ADC_CONVERSION_TICKS;
+        for (int jitter = -16; jitter <= 16; ++jitter) {
+            uint64_t observed = (completion + jitter) / CAPTURE_DIVIDER;
+            uint64_t now = observed + 256;
+            int64_t phase = adc_block_phase(extend_capture(now, (uint16_t)observed), block);
+            assert(adc_block_phase_valid(phase));
+
+            /* A missed trigger shifts every subsequent completed block by one sample. */
+            uint64_t skipped = (completion + jitter + SAMPLE_TICKS) / CAPTURE_DIVIDER;
+            uint64_t extra = (completion + jitter - SAMPLE_TICKS) / CAPTURE_DIVIDER;
+            assert(!adc_block_phase_valid(adc_block_phase(skipped, block)));
+            assert(!adc_block_phase_valid(adc_block_phase(extra, block)));
+            assert(!adc_block_phase_valid(adc_block_phase(observed, block + 1)));
+        }
+    }
+}
+
+static void check_dma_ring(void) {
+    enum { SLOTS = 8 };
+    /* Start before a physical ring wrap and let the writer stall. */
+    uint32_t head = SLOTS - 1, tail = head;
+    while (dma_ring_can_advance(head - tail, SLOTS)) {
+        uint32_t next = (head + 2) % SLOTS;
+        for (uint32_t block = tail; block <= head + 1; ++block) {
+            assert(next != block % SLOTS);
+        }
+        ++head;
+    }
+    assert(head - tail == SLOTS - 2);
+    assert((head + 2) % SLOTS == tail % SLOTS);
+    ++tail;
+    assert(dma_ring_can_advance(head - tail, SLOTS));
+}
+
 static void write_fixture(const char *path) {
     uint8_t bytes[WAV_HEADER_BYTES];
     wav_header(bytes, 16, 8 + TIMING_HEADER_BYTES + ANCHOR_BYTES);
@@ -38,6 +77,14 @@ static void write_fixture(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    assert(CLOCK_HZ == SAMPLE_RATE * SAMPLE_TICKS);
+    assert(ADC_CONVERSION_TICKS == 112);
+    assert(ADC_CONVERSION_TICKS < SAMPLE_TICKS);
+    const uint32_t last_block = UINT64_C(28800) * SAMPLE_RATE / DMA_SAMPLES;
+    assert(last_block == 10800000);
+    check_adc_cadence(1);
+    check_adc_cadence(last_block - 511);
+    check_dma_ring();
     uint32_t utc;
     assert(utc_seconds(2027, 1, 15, 20, 0, 0, &utc) && utc == 1800043200);
     assert(utc_seconds(2024, 2, 29, 23, 59, 59, &utc));

@@ -10,6 +10,12 @@ enum {
     CLOCK_HZ = 48000000,
     SAMPLE_TICKS = CLOCK_HZ / SAMPLE_RATE,
     CAPTURE_DIVIDER = 8,
+    DMA_SAMPLES = 1024,
+    ADC_CLOCK_DIVIDER = 4,
+    ADC_ACQUISITION_CYCLES = 16,
+    /* EFM32WG RM 28.3.2: acquisition plus one ADC cycle per output bit. */
+    ADC_CONVERSION_TICKS = (ADC_ACQUISITION_CYCLES + 12) * ADC_CLOCK_DIVIDER,
+    ADC_PHASE_TOLERANCE = 32,
     MAX_SEGMENT_SECONDS = 300,
     MAX_ANCHORS = MAX_SEGMENT_SECONDS + 4,
     WAV_HEADER_BYTES = 512,
@@ -46,6 +52,14 @@ bool parse_rmc_utc(const char *sentence, uint32_t *utc);
 bool utc_seconds(unsigned year, unsigned month, unsigned day, unsigned hour,
                  unsigned minute, unsigned second, uint32_t *utc);
 uint64_t extend_capture(uint64_t current_ticks, uint16_t captured);
+int64_t adc_block_phase(uint64_t timer_ticks, uint32_t completed_blocks);
+bool adc_block_phase_valid(int64_t phase);
+
+static inline bool dma_ring_can_advance(uint32_t queued, uint32_t slots) {
+    /* The other half is armed and the completed half needs a new destination. */
+    return slots > 2 && queued < slots - 2;
+}
+
 int64_t sample_at_or_after(int64_t ticks);
 bool gps_label(gps_time_t *time, uint32_t sequence, int64_t ticks, uint32_t utc);
 uint32_t gps_predict(const gps_time_t *time, uint32_t sequence, int64_t ticks);

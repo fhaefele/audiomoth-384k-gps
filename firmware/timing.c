@@ -128,6 +128,16 @@ uint64_t extend_capture(uint64_t current_ticks, uint16_t captured) {
     return current_ticks - (uint16_t)((uint16_t)current_ticks - captured);
 }
 
+int64_t adc_block_phase(uint64_t timer_ticks, uint32_t completed_blocks) {
+    int64_t trigger_ticks = (int64_t)completed_blocks * DMA_SAMPLES * SAMPLE_TICKS;
+    return (int64_t)(timer_ticks * CAPTURE_DIVIDER) - trigger_ticks;
+}
+
+bool adc_block_phase_valid(int64_t phase) {
+    return phase >= ADC_CONVERSION_TICKS - ADC_PHASE_TOLERANCE &&
+           phase <= ADC_CONVERSION_TICKS + ADC_PHASE_TOLERANCE;
+}
+
 int64_t sample_at_or_after(int64_t ticks) {
     return ticks / SAMPLE_TICKS + (ticks % SAMPLE_TICKS > 0);
 }
